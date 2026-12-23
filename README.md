@@ -264,6 +264,8 @@ These values are optional fallback paths for mounted legacy database files. They
 
 ### Upgrade to 0.4.0
 
+[Release notes](docs/releases/0.4.0.md) · [Docker Hub](https://hub.docker.com/r/tknz/mediaops)
+
 Open **Settings → Configure Plex library sources** to review storage, category, audience and manager labels. Automatic suggestions use Plex names, agents and folder roots. Overrides follow the section UUID. Manager labels are descriptive and never grant write access to another service. Confirm the suggestions before using cleanup tools.
 
 **Libraries → Library sources** separates streamed file sizes from local files and DVR recordings. Shared paths count once. Plex byte sizes are estimates of indexed content, not filesystem allocation. Library membership can overlap. Movies with the same Plex GUID in both locations appear in the overlap list. A scan with missing sizes shows partial totals.
