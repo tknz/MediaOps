@@ -2,20 +2,22 @@
 {% block content %}
 <section class="hero login-hero" data-auth="plex">
   <p class="eyebrow">MediaOps</p>
-  {% if configured %}
+  {% if configured or local_auth_configured %}
     <h1>Sign in</h1>
-    <p class="muted">Use Plex or local auth.</p>
+    <p class="muted">{% if configured %}Sign in with Plex{% if local_auth_configured %} or your local account{% endif %}.{% else %}Use your local administrator account to finish setup.{% endif %}</p>
     <div class="login-methods">
+      {% if configured %}
       <div class="plex-login-row">
         {% if plex_auth_url %}<button class="button" id="plexSignin" data-url="{{ plex_auth_url }}">Sign in with Plex</button>{% else %}<a class="button" href="/auth/start">Try again</a>{% endif %}
         <p class="muted pulse-note" id="plexStatus"></p>
       </div>
+      {% endif %}
     {% if local_auth_configured %}
       <form class="local-auth-panel" method="post" action="/auth/local">
         <p class="eyebrow">Local auth</p>
         {% if local_error %}<p class="muted">Local auth failed.</p>{% endif %}
         <div class="form-grid">
-          <label>Username<input name="username" value="{{ local_auth_username or '' }}" autocomplete="username"></label>
+          <label>Username<input name="username" autocomplete="username"></label>
           <label>Password<input name="password" type="password" autocomplete="current-password"></label>
         </div>
         <button class="mini" type="submit">Sign in</button>

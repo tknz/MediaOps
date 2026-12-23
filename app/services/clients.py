@@ -55,10 +55,17 @@ class JsonServiceClient:
             ctype = response.headers.get('content-type','')
             return response.json() if 'json' in ctype else response.text
 
+    async def delete_json(self, path: str, payload: dict):
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.request('DELETE', f"{self.cfg.url.rstrip('/')}/{path.lstrip('/')}", headers=self._headers(), json=payload)
+            response.raise_for_status()
+            return response.json() if response.content else None
+
     async def delete(self, path: str, **params):
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.delete(f"{self.cfg.url.rstrip('/')}/{path.lstrip('/')}", headers=self._headers(), params=params)
             response.raise_for_status()
+            if not response.content: return None
             ctype = response.headers.get('content-type','')
             return response.json() if 'json' in ctype else response.text
 
@@ -101,7 +108,7 @@ class PlexClient(JsonServiceClient):
             loc = item.find('Location')
             libs.append({
                 'key': item.attrib.get('key'), 'title': item.attrib.get('title'), 'type': item.attrib.get('type'),
-                'uuid': item.attrib.get('uuid'), 'path': loc.attrib.get('path') if loc is not None else None,
+                'agent': item.attrib.get('agent'), 'uuid': item.attrib.get('uuid'), 'path': loc.attrib.get('path') if loc is not None else None,
                 'scanned_at': item.attrib.get('scannedAt'),
             })
         return libs
@@ -152,6 +159,7 @@ class PlexClient(JsonServiceClient):
                 'rating_key': item.attrib.get('ratingKey'),
                 'title': item.attrib.get('title'),
                 'display_title': ((item.attrib.get('grandparentTitle') + ' - ') if item.attrib.get('grandparentTitle') else '') + (item.attrib.get('title') or ''),
+                'grandparent_rating_key': item.attrib.get('grandparentRatingKey'),
                 'grandparent_title': item.attrib.get('grandparentTitle'),
                 'parent_title': item.attrib.get('parentTitle'),
                 'media_index': int(item.attrib.get('index', '0')) if item.attrib.get('index') else None,

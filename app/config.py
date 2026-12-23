@@ -9,7 +9,9 @@ class Settings(BaseSettings):
 
     app_name: str = 'MediaOps'
     base_url: str = 'http://localhost:8000'
-    secret_key: str = 'change-me'
+    secret_key: str = ''
+    tz: str = 'UTC'
+    enable_isp_lookup: bool = False
     config_file: str = '/config/config.env'
     art_cache_dir: str = '/config/art-cache'
     database_url: str = ''
@@ -17,7 +19,7 @@ class Settings(BaseSettings):
     db_port: int = 5432
     db_name: str = 'mediaops'
     db_user: str = 'mediaops'
-    db_password: str = 'mediaops'
+    db_password: str = ''
     db_sslmode: str = ''
 
     plex_client_id: str = 'mediaops-local'
@@ -43,8 +45,6 @@ class Settings(BaseSettings):
     import_seerr_db: str = ''
     import_radarr_db: str = ''
     import_sonarr_db: str = ''
-    setup_no_auth: bool = True
-    setup_user: str = 'setup'
     local_auth_username: str = ''
     local_auth_password_hash: str = ''
     sync_interval_minutes: int = 60
@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     def build_database_url(self):
         if self.database_url:
             return self
+        if not self.db_password.strip():
+            raise RuntimeError('Set DB_PASSWORD or DATABASE_URL before starting MediaOps.')
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)
         host = self.db_host.strip() or 'db'

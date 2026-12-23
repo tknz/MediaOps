@@ -73,7 +73,9 @@ Start MediaOps and PostgreSQL:
 docker compose up -d
 ```
 
-Open `http://localhost:8000`, then:
+Keep the setup wizard private until you have created the first administrator. Compose binds to loopback by default. On a remote host, use an SSH tunnel for setup. To allow LAN access afterward, set `BIND_ADDRESS` to your LAN interface address, update `BASE_URL` and recreate the app.
+
+Open `http://localhost:8000` and follow these steps.
 
 1. Create local auth.
 2. Sign in with Plex.
@@ -121,7 +123,7 @@ Fields set by environment variables are read-only in Settings. Environment alway
 docker run -d \
   --name mediaops \
   --restart unless-stopped \
-  -p 8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -v mediaops_config:/config \
   -e BASE_URL=https://mediaops.example.com \
   -e SECRET_KEY=<long-random-value> \
@@ -217,7 +219,7 @@ If you are not using HACS, copy `custom_components/mediaops` into Home Assistant
 
 ## AI / MCP
 
-MediaOps exposes a small HTTP JSON-RPC endpoint at `POST /api/mcp` for AI tools that can speak MCP-style tool calls over HTTP. It uses the same bearer tokens as the JSON API.
+MediaOps exposes an HTTP JSON-RPC endpoint at `POST /api/mcp` for AI tools that can speak MCP-style tool calls over HTTP. It uses the same bearer tokens as the JSON API.
 
 Available tools:
 
@@ -225,6 +227,8 @@ Available tools:
 - `mediaops.overview`: usage summary for 1, 7, 30, 90, or 365 days
 - `mediaops.pending_requests`: recent requests waiting for approval
 - `mediaops.history_search`: recent watch history by title or username
+
+Jobs, library cleanup, duplicates, efficiency/health reports, streaming availability, replacement review/tracking and download controls also have API and MCP operations. See [Jobs, API and MCP](docs/jobs-api-mcp.md) for the operation map, scopes and confirmation flows. All scheduled scans appear in **Jobs** and Settings → Jobs.
 
 ## Tautulli History Import
 
@@ -254,14 +258,24 @@ These values are optional fallback paths for mounted legacy database files. They
 
 ## Updating
 
-For the standard compose install:
+### Upgrade to 0.2.0
+
+This release adds library audits, file review, tracked background jobs and download queue controls. Season packs now appear once per download. Review destructive actions and automation permissions before granting access.
+
+1. Back up PostgreSQL, the `/config` volume and your private environment file. Record the current image digest. Keep your existing database password and volume names.
+2. Check that `SECRET_KEY` contains at least 32 random characters and `DB_PASSWORD` is set, or supply a complete `DATABASE_URL` for an external database. Rotating the signing key ends all sessions.
+3. Remove legacy `SETUP_NO_AUTH` and `SETUP_USER` entries. MediaOps ignores them. Verify local administrator access or a configured Plex owner before upgrading. If your installation lacks an owner, set `PLEX_OWNER_ID` to the correct account ID. Ordinary Plex logins no longer claim ownership.
+4. Check your port binding if you replace the Compose file. Set `TZ` to an IANA time zone for dashboard times (default UTC). Confirm the streaming country in Settings. Existing saved choices take precedence over the new US default.
+5. Reverse DNS and ISP lookup are disabled by default. `ENABLE_ISP_LOOKUP=true` permits DNS queries and sends public viewer IPs to ipwho.is. Only enable it if appropriate for your users.
+
+For the standard Compose install, pull and replace only the app. Pin `tknz/mediaops:0.2.0` in Compose for a fixed version.
 
 ```sh
 docker compose pull app
-docker compose up -d app
+docker compose up -d --no-deps app
 ```
 
-The app runs database migrations on startup.
+The app applies additive schema changes on startup. Check `/healthz`, sign in and verify your library. For rollback, restore your previous image digest and matching backups with the app stopped.
 
 ## Troubleshooting
 

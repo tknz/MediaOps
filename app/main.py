@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import asyncio
 import hashlib
 import hmac
 import json
@@ -7,7 +8,7 @@ import re
 import secrets
 from zoneinfo import ZoneInfo
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
-from fastapi import FastAPI, Request, Depends, Form, Body, HTTPException
+from fastapi import FastAPI, Request, Depends, Form, Body, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi.templating import Jinja2Templates
@@ -17,6 +18,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 from .config import settings
 from .db import Base, engine, SessionLocal, ensure_schema_extensions
+from .services import replacements, replacement_tracking
 from .models import MediaRequest, PlexSession, User, ActivePlexSession, ActiveDownloadItem, UserPolicy, UserBlock, UserWatchlistItem, AppSetting
 from .services.plex_auth import create_pin, fetch_identity, fetch_pin, fetch_resources, choose_server, choose_connection, plex_auth_url
 from .services.tautulli_import import import_tautulli, import_tautulli_api, enrich_tautulli_bandwidth
@@ -37,7 +39,11 @@ from .services.local_auth import hash_password, local_auth_configured, local_ple
 from .services.integration_tokens import DEFAULT_HOMEASSISTANT_SCOPES, active_integration_tokens, issue_integration_token, revoke_integration_token
 from .api_auth import AuthContext, require_auth
 from .services import libraries as library_service
+from .services import job_engine
+from .services.job_registry import SCHEDULE_DEFAULTS
+from .services import library_audit, library_summary, download_controls, duplicate_actions, space_review, compact_policy, streaming_availability, library_actions
 from .integrations import router as integrations_router
+from .operations import router as operations_router, queue_replacement_approval
 from .services.webhooks import notify_homeassistant
 
 
@@ -71,7 +77,7 @@ MANAGED_SEERR_PERMS = (
     PERM['AUTO_REQUEST'] | PERM['AUTO_REQUEST_MOVIE'] | PERM['AUTO_REQUEST_TV']
 )
 
-SERVER_TZ = ZoneInfo('Pacific/Auckland')
+SERVER_TZ = ZoneInfo(settings.tz or 'UTC')
 
 OVERVIEW_PERIODS = (
     {'key': 'all', 'label': 'All time', 'short_label': 'All time', 'days': None},
@@ -161,10 +167,11 @@ def seerr_policy_from_permissions(value: int):
     }
 
 app = FastAPI(title=settings.app_name)
-scheduler = AsyncIOScheduler()
+scheduler = AsyncIOScheduler(timezone='UTC')
 app.add_middleware(SessionMiddleware, secret_key=settings.secret_key, same_site='lax', https_only=settings.base_url.startswith('https://'))
 app.mount('/static', StaticFiles(directory='app/static'), name='static')
 app.include_router(integrations_router)
+app.include_router(operations_router)
 templates = Jinja2Templates(directory='app/templates')
 templates.env.globals['media_server_label'] = media_server_label
 
@@ -176,10 +183,10 @@ PLEX_IMAGE_PREFIXES = ('/library/metadata/', '/photo/:/transcode')
 
 
 def validate_runtime_security() -> None:
-    if settings.secret_key.strip().lower() in WEAK_SECRET_KEYS:
+    if len(settings.secret_key.strip()) < 32 or settings.secret_key.strip().lower() in WEAK_SECRET_KEYS:
         raise RuntimeError('SECRET_KEY must be set to a long random value before MediaOps will start.')
-    if settings.setup_no_auth and not configured():
-        logger.warning('SETUP_NO_AUTH=true and Plex is not configured. Bind MediaOps to localhost or a trusted LAN until first-run setup is complete.')
+    if not configured() and not local_auth_configured(all_settings()):
+        logger.warning('Complete first-run setup over a trusted local connection before exposing MediaOps.')
 
 
 def _base_origin() -> str:
@@ -288,6 +295,7 @@ def dedupe_requests(rows):
     return sorted(best.values(), key=lambda r: r.requested_at, reverse=True)
 
 
+@job_engine.tracked('request-sync')
 async def scheduled_request_sync():
     with SessionLocal() as db:
         changed = await sync_requests(db)
@@ -296,11 +304,13 @@ async def scheduled_request_sync():
             await notify_homeassistant('requests_changed', {'changed': changed, 'pending_requests': int(pending)})
 
 
+@job_engine.tracked('plex-account-refresh')
 async def scheduled_plex_account_refresh():
     with SessionLocal() as db:
         await refresh_plex_accounts(db)
 
 
+@job_engine.tracked('plex-poll')
 async def scheduled_plex_poll():
     cfg = all_settings()
     if not cfg.get('plex_server_url') or not cfg.get('plex_server_token'):
@@ -312,9 +322,9 @@ async def scheduled_plex_poll():
         await enforce_policies(db, client, sessions)
 
 
+@job_engine.tracked('downloads-poll')
 async def scheduled_downloads_poll():
     cfg = all_settings()
-    radarr, sonarr = await service_clients()
     queue = []
     if cfg.get('plex_server_url') and cfg.get('plex_server_token'):
         try:
@@ -322,20 +332,24 @@ async def scheduled_downloads_poll():
             queue += await client.background_transcodes()
         except Exception:
             pass
-    if radarr:
-        try:
-            payload = await radarr.queue()
-            queue += [normalise_queue_item('Radarr', row) for row in payload.get('records', [])]
-        except Exception:
-            pass
-    if sonarr:
-        try:
-            payload = await sonarr.queue()
-            queue += [normalise_queue_item('Sonarr', row) for row in payload.get('records', [])]
-        except Exception:
-            pass
+    for kind in ('radarr','sonarr'):
+        for inst in library_service.arr_clients(kind, cfg):
+            try:
+                rows = await library_audit.full_queue(inst['client'])
+                queue += [normalise_queue_item(inst['name'], row) for row in rows]
+            except Exception:
+                # Preserve the last known queue during a temporary source failure.
+                with SessionLocal() as db:
+                    queue += [download_item_payload(r) for r in active_download_rows(db) if r.source == inst['name']]
     with SessionLocal() as db:
         reconcile_download_queue(db, queue)
+        if cfg.get('sabnzbd_url') and cfg.get('sabnzbd_api_key'):
+            try:
+                summary, slots = await download_controls.queue(cfg)
+                report = download_controls.snapshot(summary, slots, library_audit.state(db,'download-client'))
+                library_audit.save(db,'download-client',report)
+            except Exception:
+                pass
 
 
 def _bounded_int(value, default: int, minimum: int, maximum: int) -> int:
@@ -356,38 +370,87 @@ def scheduler_values(values: dict | None = None) -> dict[str, int]:
     }
 
 
+library_health_lock = asyncio.Lock()
+library_storage_lock = asyncio.Lock()
+
+
+@job_engine.tracked('library-health')
+async def scheduled_library_health():
+    if library_health_lock.locked():
+        return
+    async with library_health_lock:
+        await run_library_health()
+
+
+async def run_library_health():
+    with SessionLocal() as db:
+        report = await library_audit.health_audit(db)
+        if report['changed'] and (report['issue_count'] or library_audit.state(db, 'health-notified')):
+            await notify_homeassistant('library_health_changed', {'issue_count': report['issue_count']})
+            library_audit.save(db, 'health-notified', {'checked_at': report['checked_at']})
+
+
+@job_engine.tracked('library-storage')
+async def scheduled_library_storage():
+    if library_storage_lock.locked():
+        return
+    async with library_storage_lock:
+        with SessionLocal() as db:
+            await library_audit.storage_audit(db)
+
+
+@job_engine.tracked('compact-replacement-approval')
+async def scheduled_replacement_approval(confirmation, actor):
+    with SessionLocal() as db:
+        try:await replacements.approve(db,confirmation,actor)
+        except Exception as exc:
+            db.rollback()
+            previous=library_audit.state(db,replacements.KEY+'-approval') or {}
+            message=str(exc) if isinstance(exc,ValueError) else 'Approval stopped. Check Downloads before retrying.'
+            library_audit.save(db,replacements.KEY+'-approval',dict(previous,status='stopped',active=False,message=message))
+            for task in replacement_tracking.tasks(db):
+                if task['status']=='Approved' and not task.get('attempted'):replacement_tracking.save(db,task,status='Not submitted',message=message)
+
+
+@job_engine.tracked('compact-replacement-tracking')
+async def scheduled_replacement_tracking():
+    with SessionLocal() as db:
+        if await replacement_tracking.refresh(db):
+            await library_summary.summary(db,refresh=True)
+
+
+@job_engine.tracked('compact-replacements')
+async def scheduled_replacements(**filters):
+    if replacements.scan_lock.locked() or replacements.action_lock.locked(): raise job_engine.JobBusy()
+    with SessionLocal() as db:
+        await replacements.scan(db,**filters)
+
+
+@job_engine.tracked('streaming-availability')
+async def scheduled_streaming_availability(full=False):
+    with SessionLocal() as db:
+        await streaming_availability.refresh(db, limit=None if full else 100, force=full)
+
+
+@job_engine.tracked('library-inventory')
+async def scheduled_library_inventory():
+    with SessionLocal() as db:
+        await library_summary.summary(db,refresh=True)
+
+
 def configure_scheduler() -> None:
-    job_values = scheduler_values()
-    scheduler.add_job(scheduled_request_sync, 'interval', minutes=job_values['requests_minutes'], id='request-sync', replace_existing=True, next_run_time=datetime.utcnow())
-    scheduler.add_job(scheduled_plex_poll, 'interval', seconds=job_values['plex_live_seconds'], id='plex-poll', replace_existing=True, next_run_time=datetime.utcnow())
-    scheduler.add_job(scheduled_downloads_poll, 'interval', seconds=job_values['downloads_seconds'], id='downloads-poll', replace_existing=True, next_run_time=datetime.utcnow())
-    scheduler.add_job(scheduled_plex_account_refresh, 'interval', minutes=job_values['plex_accounts_minutes'], id='plex-account-refresh', replace_existing=True, next_run_time=datetime.utcnow())
+    with SessionLocal() as db:
+        approval=library_audit.state(db,replacements.KEY+'-approval') or {}
+        if approval.get('active'):
+            if approval.get('plan'):
+                scheduler.add_job(scheduled_replacement_approval,'date',run_date=datetime.utcnow()+timedelta(seconds=3),id='compact-replacement-approval',replace_existing=True,args=[None,approval.get('actor','admin')])
+            else:library_audit.save(db,replacements.KEY+'-approval',dict(approval,status='interrupted',active=False,message='App restarted. See replacement status before approving more.'))
+    job_engine.install(scheduler, globals())
 
 
-def scheduler_context() -> list[dict]:
-    labels = {
-        'plex-poll': ('Plex live sessions', 'Keeps live sessions, devices, session endings and policy enforcement current.'),
-        'downloads-poll': ('Download queue', 'Checks Radarr and Sonarr queue state for the operations banner and live view.'),
-        'plex-account-refresh': ('Plex accounts', 'Refreshes Plex friends, shared access metadata, profile fields and visible watchlist data.'),
-        'request-sync': ('Request sync', 'Imports Seerr requests and updates availability and size from Radarr/Sonarr.'),
-    }
-    units = {'plex-poll': 'seconds', 'downloads-poll': 'seconds', 'plex-account-refresh': 'minutes', 'request-sync': 'minutes'}
-    setting_names = {'plex-poll': 'job_plex_live_seconds', 'downloads-poll': 'job_downloads_seconds', 'plex-account-refresh': 'job_plex_accounts_minutes', 'request-sync': 'job_requests_minutes'}
-    values = all_settings()
-    rows = []
-    for job_id in ['plex-poll', 'downloads-poll', 'plex-account-refresh', 'request-sync']:
-        job = scheduler.get_job(job_id)
-        label, description = labels[job_id]
-        rows.append({
-            'id': job_id,
-            'label': label,
-            'description': description,
-            'setting': setting_names[job_id],
-            'unit': units[job_id],
-            'value': values.get(setting_names[job_id], ''),
-            'next_run': job.next_run_time if job else None,
-        })
-    return rows
+def scheduler_context(db=None) -> list[dict]:
+    if db is not None: return job_engine.listing(db)
+    with SessionLocal() as session: return job_engine.listing(session)
 
 
 TAUTULLI_BOOTSTRAP_FINGERPRINT_KEY = 'tautulli_api_bootstrap_fingerprint'
@@ -422,6 +485,7 @@ def tautulli_import_ok(result) -> bool:
     return bool(message and not message.startswith('Tautulli URL') and not message.startswith('Tautulli API did not'))
 
 
+@job_engine.tracked('tautulli-history')
 async def tautulli_initial_sync_job(fingerprint: str, url: str, api_key: str) -> None:
     with SessionLocal() as db:
         set_app_setting(db, TAUTULLI_BOOTSTRAP_STATUS_KEY, 'Syncing Tautulli history and bandwidth estimates...')
@@ -470,7 +534,7 @@ def settings_template_context(request: Request, values: dict, user, db: Session 
         'local_auth_configured': local_auth_configured(values),
         'user': user,
         'services': service_context(values),
-        'jobs': scheduler_context(),
+        'jobs': scheduler_context(db),
         'setup_token': request.session.get('setup_token') or '',
         'test': {'kind': test_kind, 'ok': test_ok, 'message': test_message},
         'import_result': {'ok': import_ok, 'message': import_message},
@@ -526,13 +590,6 @@ def healthz():
 
 
 def current_user(request: Request, db: Session):
-    if settings.setup_no_auth and not configured():
-        setup_name = settings.setup_user or 'setup'
-        user = db.scalar(select(User).where(User.plex_id == f'setup-{setup_name}'))
-        if not user:
-            user = User(plex_id=f'setup-{setup_name}', username=setup_name, email=None, display_name='Setup admin', is_admin=True)
-            db.add(user); db.commit(); db.refresh(user)
-        return user
     plex_id = request.session.get('plex_id')
     if not plex_id:
         return None
@@ -742,6 +799,7 @@ def format_bytes(value):
     return f'{n:.1f} {units[idx]}' if n < 10 else f'{n:.0f} {units[idx]}'
 
 templates.env.filters['bytes'] = format_bytes
+templates.env.filters['server_time'] = format_server_time
 
 
 def api_user_payload(context: AuthContext) -> dict:
@@ -1153,15 +1211,16 @@ def normalise_queue_item(source: str, item: dict):
     sizeleft = item.get('sizeleft') or 0
     progress = round(100 - ((float(sizeleft) / float(size)) * 100), 1) if size else None
     messages = item.get('statusMessages') or []
-    message = '; '.join(
-        m for m in (
-            msg.get('message') or msg.get('title') or ''
-            for msg in messages if isinstance(msg, dict)
-        ) if m
-    )
-    item_id = item.get('id') or item.get('downloadId') or item.get('trackedDownloadState') or title
+    message = '; '.join(dict.fromkeys(
+        str(text) for entry in messages if isinstance(entry, dict)
+        for text in (entry.get('messages') or [entry.get('message') or entry.get('title')]) if text
+    )) or item.get('errorMessage')
+    # Arr emits one queue record per episode for season packs. Its queue-row ID
+    # changes, while downloadId is the stable SAB job shared by those episodes.
+    # Queue reconciliation collapses episode rows for the same download.
+    item_id = item.get('downloadId') or item.get('id') or item.get('trackedDownloadState') or title
     return {
-        'item_key': f"{source}:{item_id}:{title}"[:240],
+        'item_key': f"{source}:{item_id}"[:240] if item.get('downloadId') else f"{source}:{item_id}:{title}"[:240],
         'source': source,
         'title': title,
         'status': item.get('status') or item.get('trackedDownloadStatus') or 'unknown',
@@ -1175,14 +1234,48 @@ def normalise_queue_item(source: str, item: dict):
         'progress': progress,
         'tracked_download_status': item.get('trackedDownloadStatus'),
         'tracked_download_state': item.get('trackedDownloadState'),
-        'message': message or item.get('errorMessage'),
+        'message': message,
         'download_id': item.get('downloadId'),
+        'episode_count': 1,
     }
 
 
 def reconcile_download_queue(db: Session, queue: list[dict]) -> tuple[int, int]:
     now = datetime.utcnow()
     seen = set()
+    # Collapse Arr's per-episode records into one row per source download.
+    deduplicated = {}
+    for item in queue:
+        download_id = item.get('download_id')
+        source = item.get('source') or 'Unknown'
+        if not download_id or source == 'SABnzbd':
+            key = str(item.get('item_key') or f"{source}:{item.get('title')}")
+            deduplicated[key] = item
+            continue
+        key = f"{source}:{download_id}"
+        current = deduplicated.get(key)
+        if current is None:
+            current = dict(item)
+            current['item_key'] = key[:240]
+            current['episode_count'] = int(item.get('episode_count') or 1)
+            deduplicated[key] = current
+        else:
+            current['episode_count'] += int(item.get('episode_count') or 1)
+            # Queue-wide details should reflect the worst state and the largest
+            # size, while message text remains available for review.
+            if item.get('message') and item['message'] not in (current.get('message') or ''):
+                current['message'] = '; '.join(filter(None, [current.get('message'), item['message']]))
+            current['size_bytes'] = max(current.get('size_bytes') or 0, item.get('size_bytes') or 0) or None
+            current['size_left_bytes'] = max(current.get('size_left_bytes') or 0, item.get('size_left_bytes') or 0) or None
+            current['progress'] = min(current.get('progress') or 0, item.get('progress') or 0)
+            rank = {'error': 2, 'warning': 1}
+            if rank.get(item.get('tracked_download_status'), 0) > rank.get(current.get('tracked_download_status'), 0):
+                current['tracked_download_status'] = item['tracked_download_status']
+                current['tracked_download_state'] = item.get('tracked_download_state')
+                current['status'] = item.get('status') or current.get('status')
+        if current['episode_count'] > 1:
+            current['title'] = f"{current.get('title') or 'Unknown'} · {current['episode_count']} episodes"
+    queue = list(deduplicated.values())
     for item in queue:
         key = str(item.get('item_key') or f"{item.get('source')}:{item.get('title')}")
         seen.add(key)
@@ -1205,7 +1298,8 @@ def reconcile_download_queue(db: Session, queue: list[dict]) -> tuple[int, int]:
             'last_seen_at': now,
         }
         if not row:
-            db.add(ActiveDownloadItem(item_key=key, **values))
+            row = ActiveDownloadItem(item_key=key, **values)
+            db.add(row)
         else:
             for attr, value in values.items():
                 setattr(row, attr, value)
@@ -1219,12 +1313,25 @@ def reconcile_download_queue(db: Session, queue: list[dict]) -> tuple[int, int]:
     return len(seen), removed
 
 
+def download_display_title(title: str) -> str:
+    # Presentation only: retain the original release name for inspection.
+    match = re.search(r"[ ._(]+((?:19|20)\d{2})(?=[ ._)]+(?:\d{3,4}p|WEB|BluRay|REPACK|MULTI|AMZN|NF|HDTV|Hybrid)|[)]?$)", title, re.I)
+    if match:
+        name = title[:match.start()].replace('.', ' ').replace('_', ' ').strip()
+        return f"{name} ({match[1]})"
+    episode = re.search(r'[ ._]+(S\d{1,2}(?:E\d{1,3})?)(?=[ ._-])', title, re.I)
+    if episode:
+        return title[:episode.start()].replace('.', ' ').replace('_', ' ').strip() + ' · ' + episode[1].upper()
+    return title
+
+
 def download_item_payload(row: ActiveDownloadItem) -> dict:
     size = int(row.size_bytes or 0)
     return {
         'item_key': row.item_key,
         'source': row.source,
         'title': row.title,
+        'display_title': download_display_title(row.title),
         'status': row.status or row.tracked_download_status or 'unknown',
         'quality': row.quality,
         'protocol': row.protocol,
@@ -1238,6 +1345,7 @@ def download_item_payload(row: ActiveDownloadItem) -> dict:
         'tracked_download_state': row.tracked_download_state,
         'message': row.message,
         'download_id': row.download_id,
+        'episode_count': 1,
         'last_seen_at': iso(row.last_seen_at),
     }
 
@@ -1247,7 +1355,20 @@ def active_download_rows(db: Session) -> list[ActiveDownloadItem]:
 
 
 def active_download_payloads(db: Session) -> list[dict]:
-    return [download_item_payload(row) for row in active_download_rows(db)]
+    rows = download_controls.attach([download_item_payload(row) for row in active_download_rows(db)], library_audit.state(db,'download-client'))
+    for row in rows:
+        row['display_title'] = download_display_title(row['title'])
+        row['size_gb'] = round(row['size_bytes']/1e9,2) if row.get('size_bytes') else None
+        row['speed_label'] = format_bytes(row['speed_bps'])+'/s avg' if row.get('speed_bps') is not None else '—'
+    return rows
+
+
+def download_queue_stats(db):
+    report = library_audit.state(db,'download-client')
+    if not report: return dict(client_status='Not connected', queue_speed_label='—')
+    fresh = (datetime.utcnow()-datetime.fromisoformat(report['checked_at'])).total_seconds()<120
+    return dict(client_status=('Paused' if report.get('paused') else 'Connected') if fresh else 'Stale data',
+        queue_speed_label=format_bytes(report['queue_speed_bps'])+'/s' if fresh else '—', checked_at=report['checked_at'])
 
 
 def ops_stats(downloads: list[dict]) -> dict:
@@ -1295,8 +1416,20 @@ async def _finish_plex_auth(request: Request, db: Session, token: str) -> dict:
     ident = await fetch_identity(token)
     plex_id = str(ident['id'])
     values = all_settings()
-    first_admin = not values.get('plex_owner_id')
-    auth_flow = request.session.get('auth_flow') or ('setup' if first_admin else 'login')
+    auth_flow = request.session.get('auth_flow', 'login')
+    owner = str(values.get('plex_owner_id') or '')
+    # Recheck authorization here. Another browser might have completed setup
+    # between issuing this PIN and the Plex callback.
+    if auth_flow == 'setup':
+        if configured() or local_auth_configured(values):
+            actor = current_user(request, db)
+            if not actor or not actor.is_admin:
+                return {'status': 'expired', 'redirect': '/'}
+        if owner and owner != plex_id:
+            return {'status': 'expired', 'redirect': '/'}
+    elif not configured():
+        return {'status': 'expired', 'redirect': '/'}
+    first_admin = auth_flow == 'setup' and not owner
     user = db.scalar(select(User).where(User.plex_id == plex_id))
     if not user:
         user = User(
@@ -1375,6 +1508,10 @@ async def _settings_from_form(request: Request) -> dict:
     form = await request.form()
     def first(name, default=''):
         return str(form.get(name, default) or '')
+    try:
+        streaming_country = streaming_availability.region({'streaming_region': first('streaming_region', all_settings().get('streaming_region','US'))})
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
     radarr = []
     for name, url, key in zip(form.getlist('radarr_name'), form.getlist('radarr_url_multi'), form.getlist('radarr_api_key_multi')):
         if str(name or url or key).strip():
@@ -1397,12 +1534,17 @@ async def _settings_from_form(request: Request) -> dict:
         'sonarr_api_key': sonarr[0]['api_key'] if sonarr else first('sonarr_api_key'),
         'radarr_instances': json.dumps(radarr),
         'sonarr_instances': json.dumps(sonarr),
+        'streaming_region': streaming_country,
+        'space_review_min_gb': first('space_review_min_gb', all_settings().get('space_review_min_gb','25')),
         'job_plex_live_seconds': first('job_plex_live_seconds', '30'),
         'job_plex_accounts_minutes': first('job_plex_accounts_minutes', '60'),
         'job_requests_minutes': first('job_requests_minutes', str(settings.sync_interval_minutes)),
         'homeassistant_webhook_url': first('homeassistant_webhook_url'),
         'homeassistant_webhook_token': first('homeassistant_webhook_token'),
     }
+    existing=all_settings()
+    values.update({key:first(key,existing.get(key,default)) for key,default in compact_policy.PREFERENCE_DEFAULTS.items()})
+    values.update({key:first(key,existing.get(key,default)) for key,default in SCHEDULE_DEFAULTS.items()})
     if 'local_auth_username' in form:
         values['local_auth_username'] = first('local_auth_username', 'admin') or 'admin'
     password = first('local_auth_password')
@@ -1534,9 +1676,9 @@ def summary_query(db: Session, username: str | None = None, since: datetime | No
 
 @app.get('/', response_class=HTMLResponse)
 async def home(request: Request, db: Session = Depends(get_db)):
-    if not configured():
-        return RedirectResponse('/setup/services' if settings.setup_no_auth else '/setup', status_code=302)
     user = current_user(request, db)
+    if not configured() and (not local_auth_configured(all_settings()) or (user and user.is_admin)):
+        return RedirectResponse('/setup', status_code=302)
     if not user:
         plex_auth_url_value = None
         if configured():
@@ -1568,7 +1710,6 @@ async def home(request: Request, db: Session = Depends(get_db)):
             'configured': configured(),
             'plex_auth_url': plex_auth_url_value,
             'local_auth_configured': local_auth_configured(values),
-            'local_auth_username': values.get('local_auth_username') or '',
             'local_error': request.query_params.get('local_error') or '',
         })
     if user.is_admin:
@@ -1578,6 +1719,8 @@ async def home(request: Request, db: Session = Depends(get_db)):
 
 @app.get('/auth/start')
 async def auth_start(request: Request):
+    if not configured():
+        return RedirectResponse('/', status_code=303)
     request.session.clear()
     request.session['auth_flow'] = 'login'
     try:
@@ -1603,7 +1746,7 @@ async def auth_local(request: Request, db: Session = Depends(get_db), username: 
     user = ensure_local_admin(db, configured_username)
     request.session.clear()
     request.session['plex_id'] = user.plex_id
-    return RedirectResponse('/admin', status_code=303)
+    return RedirectResponse('/admin' if configured() else '/setup', status_code=303)
 
 
 @app.get('/auth/complete')
@@ -1636,6 +1779,8 @@ def logout(request: Request):
 async def setup_get(request: Request, db: Session = Depends(get_db), reconnect: str = ''):
     values = all_settings()
     current = current_user(request, db)
+    if local_auth_configured(values) and (not current or not current.is_admin):
+        return RedirectResponse('/', status_code=302)
     if not request.session.get('setup_token'):
         request.session['setup_token'] = secrets.token_urlsafe(32)
     plex_auth_url_value = None
@@ -1656,12 +1801,17 @@ async def setup_get(request: Request, db: Session = Depends(get_db), reconnect: 
                 expired = datetime.utcnow() - datetime.fromisoformat(created_raw) > timedelta(minutes=8)
             except Exception:
                 expired = True
-        if not request.session.get('pin_id') or expired:
+        if not request.session.get('pin_id') or expired or request.session.get('auth_flow') != 'setup':
+            clear_plex_setup_state(request)
             request.session['auth_flow'] = 'setup'
-            pin = await create_pin()
-            request.session['pin_id'] = pin.id
-            request.session['pin_code'] = pin.code
-            request.session['pin_created_at'] = datetime.utcnow().isoformat()
+            try:
+                pin = await create_pin()
+            except Exception:
+                logger.warning('Plex sign-in unavailable. Local account setup is still available.')
+            else:
+                request.session['pin_id'] = pin.id
+                request.session['pin_code'] = pin.code
+                request.session['pin_created_at'] = datetime.utcnow().isoformat()
         code = request.session.get('pin_code')
         if code:
             plex_auth_url_value = plex_auth_url(code, public_url('/auth/complete'))
@@ -1671,6 +1821,7 @@ async def setup_get(request: Request, db: Session = Depends(get_db), reconnect: 
         'user': current,
         'services': service_context(values),
         'plex_auth_url': plex_auth_url_value,
+        'configured': configured(),
         'reconnecting': reconnecting,
         'local_auth_configured': local_auth_configured(values),
         'local_error': request.query_params.get('local_error') or '',
@@ -1714,7 +1865,7 @@ async def setup_local_auth(
     current = current_user(request, db)
     if configured() and (not current or not current.is_admin):
         return RedirectResponse('/', status_code=302)
-    if local_auth_configured(values) and (not current or not current.is_admin):
+    if (local_auth_configured(values) or values.get('plex_owner_id')) and (not current or not current.is_admin):
         return RedirectResponse('/', status_code=302)
     if not configured() and not local_auth_configured(values) and not setup_token_valid(request, form):
         return Response('Setup session token required', status_code=403)
@@ -1732,7 +1883,7 @@ def setup_plex_server(request: Request, db: Session = Depends(get_db)):
     user = current_user(request, db)
     pending = PENDING_PLEX_AUTHS.get(request.session.get('setup_auth_id') or '')
     servers = [s for s in ((pending or {}).get('servers') or []) if s.get('owned')]
-    if not user or not servers:
+    if not user or not user.is_admin or not servers or pending.get('owner') != user.plex_id:
         return RedirectResponse('/setup', status_code=302)
     return templates.TemplateResponse('setup_plex_server.html', {'request': request, 'user': user, 'servers': servers})
 
@@ -1742,18 +1893,24 @@ async def setup_plex_server_post(request: Request, db: Session = Depends(get_db)
     user = current_user(request, db)
     setup_id = request.session.get('setup_auth_id') or ''
     pending = PENDING_PLEX_AUTHS.get(setup_id) or {}
-    token = pending.get('token') or request.session.get('plex_token_pending')
-    owner = pending.get('owner') or request.session.get('plex_owner_pending') or (user.plex_id if user else '')
-    if not user or not token:
+    token = pending.get('token')
+    owner = pending.get('owner')
+    if not user or not user.is_admin or not token or owner != user.plex_id:
         return RedirectResponse('/setup', status_code=302)
-    if not server_name:
-        for s in pending.get('servers') or []:
-            if s.get('clientIdentifier') == machine_id:
-                server_name = s.get('name') or ''
-                break
-    set_settings({'media_server_type': 'plex', 'plex_server_url': uri, 'plex_server_token': token, 'plex_owner_id': all_settings().get('plex_owner_id') or owner, 'plex_machine_id': machine_id, 'plex_server_name': server_name})
-    user.is_admin = True
-    db.commit()
+    server = next((item for item in pending.get('servers', [])
+                   if item.get('owned') and item.get('clientIdentifier') == machine_id), None)
+    if not server or (all_settings().get('plex_owner_id') or owner) != owner:
+        return Response('Choose an owned Plex server', status_code=403)
+    # Administrators can supply a custom LAN or reverse-proxy URL for an owned server.
+    try:
+        target = urlsplit(uri)
+        valid = target.scheme in {'http', 'https'} and target.hostname and target.username is None
+        _ = target.port
+    except ValueError:
+        valid = False
+    if not valid:
+        return Response('Invalid Plex server address', status_code=400)
+    set_settings({'media_server_type': 'plex', 'plex_server_url': uri, 'plex_server_token': token, 'plex_owner_id': owner, 'plex_machine_id': machine_id, 'plex_server_name': server.get('name') or server_name})
     try:
         await refresh_plex_accounts(db)
     except Exception:
@@ -1784,10 +1941,9 @@ def setup_services(request: Request, db: Session = Depends(get_db), test_kind: s
 async def setup_post(request: Request, db: Session = Depends(get_db)):
     form = await request.form()
     current = current_user(request, db)
-    if configured():
-        if not current or not current.is_admin:
-            return RedirectResponse('/', status_code=302)
-    elif not setup_token_valid(request, form):
+    if not current or not current.is_admin:
+        return Response('Administrator sign-in required', status_code=403)
+    if not configured() and not setup_token_valid(request, form):
         return Response('Setup session token required', status_code=403)
     if redirect := setup_local_auth_required_redirect(all_settings()):
         return redirect
@@ -1837,10 +1993,9 @@ async def settings_post(request: Request, db: Session = Depends(get_db)):
 async def settings_test_service(request: Request, db: Session = Depends(get_db)):
     user = current_user(request, db)
     form = await request.form()
-    if configured():
-        if not user or not user.is_admin:
-            return RedirectResponse('/', status_code=302)
-    elif not setup_token_valid(request, form):
+    if not user or not user.is_admin:
+        return Response('Administrator sign-in required', status_code=403)
+    if not configured() and not setup_token_valid(request, form):
         return Response('Setup session token required', status_code=403)
     set_settings(await _settings_from_form(request))
     configure_scheduler()
@@ -1875,10 +2030,9 @@ async def settings_test_service(request: Request, db: Session = Depends(get_db))
 async def settings_import_tautulli(request: Request, db: Session = Depends(get_db)):
     user = current_user(request, db)
     form = await request.form()
-    if configured():
-        if not user or not user.is_admin:
-            return RedirectResponse('/', status_code=302)
-    elif not setup_token_valid(request, form):
+    if not user or not user.is_admin:
+        return Response('Administrator sign-in required', status_code=403)
+    if not configured() and not setup_token_valid(request, form):
         return Response('Setup session token required', status_code=403)
     set_settings(await _settings_from_form(request))
     configure_scheduler()
@@ -1906,10 +2060,9 @@ async def settings_import_tautulli(request: Request, db: Session = Depends(get_d
 async def settings_test_homeassistant_webhook(request: Request, db: Session = Depends(get_db)):
     user = current_user(request, db)
     form = await request.form()
-    if configured():
-        if not user or not user.is_admin:
-            return RedirectResponse('/', status_code=302)
-    elif not setup_token_valid(request, form):
+    if not user or not user.is_admin:
+        return Response('Administrator sign-in required', status_code=403)
+    if not configured() and not setup_token_valid(request, form):
         return Response('Setup session token required', status_code=403)
     set_settings(await _settings_from_form(request))
     configure_scheduler()
@@ -1956,10 +2109,9 @@ async def settings_revoke_integration_token(request: Request, db: Session = Depe
 async def settings_enrich_tautulli_bandwidth(request: Request, db: Session = Depends(get_db)):
     user = current_user(request, db)
     form = await request.form()
-    if configured():
-        if not user or not user.is_admin:
-            return RedirectResponse('/', status_code=302)
-    elif not setup_token_valid(request, form):
+    if not user or not user.is_admin:
+        return Response('Administrator sign-in required', status_code=403)
+    if not configured() and not setup_token_valid(request, form):
         return Response('Setup session token required', status_code=403)
     set_settings(await _settings_from_form(request))
     configure_scheduler()
@@ -2034,6 +2186,7 @@ async def admin_page(request: Request, db: Session = Depends(get_db), period: st
         'request_leaders': request_leaders, 'requests': requests, 'spotlight_sessions': spotlight_sessions,
         'unique_shows': unique_shows, 'unique_movies': unique_movies,
         'overview_periods': OVERVIEW_PERIODS, 'overview_period': overview_period,
+        'inventory': await library_summary.summary(db),
     })
 
 
@@ -2073,7 +2226,7 @@ async def live_summary_api(request: Request, db: Session = Depends(get_db)):
         'downloads': downloads,
         'active_bandwidth_kbps': active_kbps,
         'active_streams': len(active),
-        'ops': ops_stats(downloads),
+        'ops': dict(ops_stats(downloads), **download_queue_stats(db)),
     })
 
 
@@ -2120,10 +2273,11 @@ async def seerr_decline_request_api(request_id: str, db: Session = Depends(get_d
 
 @app.get('/api/libraries')
 async def libraries_api(
-    q: str = '', kind: str = 'all', source: str = 'all',
+    q: str = '', kind: str = 'all', source: str = 'all', preset: str = '', months: int = 24, before: str = '',
+    history: str = '', viewer: str = '', sort: str = '', direction: str = 'asc', page: int = 1, page_size: int = 50, provider: str = 'all',
     db: Session = Depends(get_db), context: AuthContext = Depends(require_auth)
 ):
-    payload = await library_service.browse_libraries_payload(db, q, kind, source)
+    payload = await browse_library_request(db, q, kind, source, preset, months, before, history, viewer, sort, direction, page, page_size, provider)
     payload['user'] = api_user_payload(context)
     payload['server_label'] = media_server_label()
     return payload
@@ -2148,17 +2302,29 @@ async def libraries_monitor_api(
     )
 
 
-@app.post('/api/libraries/manage/delete')
-async def libraries_delete_api(
-    payload: dict = Body(...), context: AuthContext = Depends(require_auth)
-):
+@app.get('/api/libraries/manage/delete-review')
+async def libraries_delete_review_api(kind: str, source_index: int, item_id: int, db: Session = Depends(get_db), context: AuthContext = Depends(require_auth)):
     require_api_write(context, 'libraries.delete')
-    return await library_service.delete_library_item(
-        str(payload.get('kind') or ''),
-        int(payload.get('source_index') or 0),
-        int(payload.get('item_id') or 0),
-        bool(payload.get('delete_files', True)),
-    )
+    if not context.is_admin: raise HTTPException(403, 'Admin required')
+    try:
+        review = await library_actions.inspect(db, kind, source_index, item_id)
+        await streaming_availability.refresh(db, [review['item']], limit=1)
+        return dict(library_actions.public(review), confirmation=library_actions.token(review))
+    except (ValueError, StopIteration): raise HTTPException(422, 'Could not inspect this library item.')
+
+
+@app.post('/api/libraries/manage/delete')
+async def libraries_delete_api(payload: dict = Body(...), db: Session = Depends(get_db), context: AuthContext = Depends(require_auth)):
+    require_api_write(context, 'libraries.delete')
+    if not context.is_admin: raise HTTPException(403, 'Admin required')
+    if payload.get('confirm') != 'delete' or not payload.get('confirmation'): raise HTTPException(422, 'Review and confirm the deletion first.')
+    try:
+        result = await library_actions.execute(db, payload['confirmation'], str(payload.get('mode') or ''), context.username)
+    except Exception as exc:
+        if isinstance(exc, ValueError): raise HTTPException(409, str(exc))
+        raise HTTPException(409, 'Deletion could not be confirmed. Check the source before retrying.')
+    scheduler.add_job(scheduled_library_inventory, 'date', run_date=datetime.utcnow(), id='inventory-after-delete', replace_existing=True)
+    return result
 
 
 @app.get('/api/graphs')
@@ -2233,6 +2399,7 @@ async def admin_overview_api(period: str = 'all', db: Session = Depends(get_db),
     return {
         'user': api_user_payload(context),
         'period': {'key': overview_period['key'], 'label': overview_period['label'], 'days': overview_period['days']},
+        'inventory': await library_summary.summary(db),
         'kpis': {'hours': int(seconds or 0) / 3600, 'sessions': sessions, 'terabytes': int(streamed or 0) / 1e12, 'transcodes': transcodes},
         'leaders': [{'username': r.username, 'sessions': int(r.sessions or 0), 'seconds': int(r.seconds or 0), 'bytes': int(r.bytes or 0)} for r in leaders],
         'request_leaders': [{'requester_name': r.requester_name, 'requests': int(r.requests or 0), 'bytes': int(r.bytes or 0)} for r in request_leaders],
@@ -2249,7 +2416,7 @@ async def live_api(db: Session = Depends(get_db), context: AuthContext = Depends
         'stats': live_stats_from_payloads(sessions),
         'sessions': sessions,
         'downloads': downloads,
-        'ops': ops_stats(downloads),
+        'ops': dict(ops_stats(downloads), **download_queue_stats(db)),
     }
 
 
@@ -2447,21 +2614,14 @@ async def unmonitor_download_media(request: Request, title: str = Form(...), req
 @app.post('/downloads/media/delete-files')
 async def delete_download_media_files(request: Request, title: str = Form(...), request_type: str = Form(...), db: Session = Depends(get_db)):
     user = current_user(request, db)
-    if not user or not user.is_admin:
-        return RedirectResponse('/', status_code=302)
-    client, media, target = await find_arr_media(title, request_type)
-    if not client:
-        return request_redirect(f'{target} is not configured.', 'bad')
-    if not media or not media.get('id'):
-        return request_redirect(f'{target} did not find {title}.', 'bad')
-    try:
-        if request_type == 'movie':
-            await client.delete_movie(int(media['id']), delete_files=True)
-        else:
-            await client.delete_series(int(media['id']), delete_files=True)
-    except Exception:
-        return request_redirect(f'Could not delete files for {title} through {target}.', 'bad')
-    return request_redirect(f'Delete files command sent to {target} for {title}.')
+    if not user or not user.is_admin: raise HTTPException(403, 'Admin required')
+    kind = 'movie' if request_type == 'movie' else 'series'
+    inventory, errors = await library_service.library_inventory(db, include_usage=False)
+    matches = [i for i in inventory if i['kind'] == kind and library_service.normalized_title(i['title']) == library_service.normalized_title(title)]
+    if len(matches) == 1 and not errors:
+        item = matches[0]
+        return RedirectResponse('/libraries/manage/delete-review?' + urlencode(dict(kind=kind,source_index=item['source_index'],item_id=item['id'])),status_code=303)
+    return RedirectResponse('/libraries?' + urlencode(dict(q=title,kind=kind,notice='Choose the source library before deleting.')),status_code=303)
 
 
 @app.get('/graphs', response_class=HTMLResponse)
@@ -2630,10 +2790,28 @@ async def live(request: Request, db: Session = Depends(get_db)):
     live_stats = live_stats_from_payloads(enriched_sessions)
     response = templates.TemplateResponse('live.html', {
         'request': request, 'user': user, 'sessions': enriched_sessions, 'downloads': downloads,
-        'ops_stats': ops_stats(downloads), 'config': cfg, 'live_stats': live_stats,
+        'ops_stats': dict(ops_stats(downloads), **download_queue_stats(db)), 'config': cfg, 'live_stats': live_stats,
     })
     response.headers['Cache-Control'] = 'no-store'
     return response
+
+
+@app.post('/live/downloads/control')
+async def live_download_control(request: Request, download_id: str = Form(...), action: str = Form(...), priority: str = Form('0'), db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin: raise HTTPException(403, 'Admin required')
+    try:
+        await download_controls.control(download_id, action, priority)
+    except ValueError as exc:
+        return RedirectResponse('/live?' + urlencode({'download_error': str(exc)}), status_code=303)
+    except Exception:
+        return RedirectResponse('/live?' + urlencode({'download_error':'Client did not confirm the change. Refresh before retrying.'}), status_code=303)
+    try:
+        summary, slots = await download_controls.queue()
+        library_audit.save(db,'download-client',download_controls.snapshot(summary,slots,library_audit.state(db,'download-client')))
+    except Exception:
+        return RedirectResponse('/live?' + urlencode({'download_error':'Change accepted; queue refresh failed. Refresh to see the latest status.'}), status_code=303)
+    return RedirectResponse('/live?download_updated=1', status_code=303)
 
 
 @app.post('/live/terminate')
@@ -2794,94 +2972,60 @@ def save_user_policy(
     return RedirectResponse(f'/users/{username}?tab=permissions', status_code=303)
 
 
+async def browse_library_request(db, q, kind, source, preset, months, before, history, viewer, sort, direction, page, page_size, provider='all'):
+    if before:
+        try:
+            datetime.strptime(before, '%Y-%m-%d')
+        except ValueError:
+            raise HTTPException(422, 'Cutoff must be a date: YYYY-MM-DD')
+    return await library_service.browse_libraries_payload(db, q, kind, source, preset=preset, months=months, before=before,
+        history=history, viewer=viewer, sort=sort, direction=direction, page=page, page_size=page_size, provider=provider)
+
+
 @app.get('/libraries', response_class=HTMLResponse)
-async def libraries(request: Request, db: Session = Depends(get_db), q: str = '', kind: str = 'all', source: str = 'all'):
+async def libraries(request: Request, db: Session = Depends(get_db), q: str = '', kind: str = 'all', source: str = 'all',
+    preset: str = '', months: int = 24, before: str = '', history: str = '', viewer: str = '', sort: str = '',
+    direction: str = 'asc', page: int = 1, page_size: int = 50, provider: str = 'all'):
     user = current_user(request, db)
     if not user:
         return RedirectResponse('/', status_code=302)
-    cfg = all_settings()
-    libs = []
-    if cfg.get('plex_server_url') and cfg.get('plex_server_token'):
-        try:
-            client = PlexClient(ServiceConfig(url=cfg['plex_server_url'], token=cfg['plex_server_token']))
-            libs = await client.libraries()
-            for lib in libs:
-                try:
-                    lib['count'] = await client.library_count(lib['key'])
-                except Exception:
-                    lib['count'] = 0
-                lib['bytes'] = None
-        except Exception:
-            libs = []
+    payload = await browse_library_request(db, q, kind, source, preset, months, before, history, viewer, sort, direction, page, page_size, provider)
+    payload.update(user={'is_admin': user.is_admin}, server_label=media_server_label())
+    return templates.TemplateResponse('libraries.html', {'request': request, 'user': user, 'payload': payload})
 
-    inventory = []
-    errors = []
-    for inst in _arr_clients('radarr'):
-        try:
-            movies = await inst['client'].movies()
-            inventory += [normalise_movie(m, inst['name'], inst['index']) for m in movies]
-        except Exception as exc:
-            errors.append(f"{inst['name']}: {exc}")
-    for inst in _arr_clients('sonarr'):
-        try:
-            series = await inst['client'].series()
-            inventory += [normalise_series(row, inst['name'], inst['index']) for row in series]
-        except Exception as exc:
-            errors.append(f"{inst['name']}: {exc}")
 
-    enrich_inventory_usage(db, inventory)
-    movies = [i for i in inventory if i['kind'] == 'movie']
-    series = [i for i in inventory if i['kind'] == 'series']
-    sources = sorted({i['source'] for i in inventory})
-    selected_item = selected_library_item(inventory, q, kind, source)
-    selected_detail = library_item_detail(db, selected_item) if selected_item else None
-    query = (q or '').strip().lower()
-    filtered = inventory
-    if kind in {'movie', 'series'}:
-        filtered = [i for i in filtered if i['kind'] == kind]
-    if source and source != 'all':
-        filtered = [i for i in filtered if i['source'] == source]
-    if query:
-        filtered = [i for i in filtered if query in (i['title'] or '').lower() or query in (i.get('path') or '').lower()]
-    filtered = sorted(filtered, key=lambda i: (i.get('title') or '').lower())[:250]
-    library_stats = {
-        'movies_count': len(movies), 'movies_size': sum(i['size'] for i in movies),
-        'series_count': len(series), 'series_size': sum(i['size'] for i in series),
-        'total_size': sum(i['size'] for i in inventory),
-        'movie_top': sorted(movies, key=lambda i: i['size'], reverse=True)[:8],
-        'series_top': sorted(series, key=lambda i: i['size'], reverse=True)[:8],
-        'stale_large': sorted([i for i in inventory if i.get('plays', 0) > 0 and i.get('stale_days', 0) >= 180], key=lambda i: (i.get('size') or 0) * i.get('stale_days', 0), reverse=True)[:8],
-        'never_watched': sorted([i for i in inventory if i.get('plays', 0) == 0], key=lambda i: i.get('size') or 0, reverse=True)[:8],
-        'recently_watched': sorted([i for i in inventory if i.get('last_watched_at')], key=lambda i: i.get('last_watched_at'), reverse=True)[:8],
-    }
-    return templates.TemplateResponse('libraries.html', {
-        'request': request, 'user': user, 'libraries': libs, 'items': filtered,
-        'q': q, 'kind': kind, 'source': source, 'sources': sources,
-        'stats': library_stats, 'errors': errors, 'selected_item': selected_item, 'selected_detail': selected_detail,
-    })
+@app.get('/libraries/manage/delete-review', response_class=HTMLResponse)
+async def library_delete_review(request: Request, kind: str, source_index: int, item_id: int, db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin: raise HTTPException(403, 'Admin required')
+    try:
+        review = await library_actions.inspect(db, kind, source_index, item_id)
+        await streaming_availability.refresh(db, [review['item']], limit=1)
+    except Exception:
+        raise HTTPException(409, 'Could not check the current files. Refresh and try again.')
+    return templates.TemplateResponse('library_delete.html', dict(request=request, user=user, review=library_actions.public(review), confirmation=library_actions.token(review)))
 
 
 @app.post('/libraries/manage/delete')
-async def delete_library_item(
-    request: Request, db: Session = Depends(get_db), kind: str = Form(...), source_index: int = Form(...), item_id: int = Form(...),
-    delete_files: bool = Form(True), return_to: str = Form('/libraries')
-):
+async def delete_library_item(request: Request, db: Session = Depends(get_db), confirmation: str = Form(...), mode: str = Form(...), confirm: str = Form(...)):
     user = current_user(request, db)
-    if not user or not user.is_admin:
-        return RedirectResponse('/', status_code=302)
+    if not user or not user.is_admin: raise HTTPException(403, 'Admin required')
+    if confirm != 'delete': raise HTTPException(422, 'Confirm the deletion first.')
     try:
-        if kind == 'movie':
-            clients = _arr_clients('radarr')
-            inst = next(c for c in clients if c['index'] == source_index)
-            await inst['client'].delete_movie(item_id, delete_files=delete_files)
-        elif kind == 'series':
-            clients = _arr_clients('sonarr')
-            inst = next(c for c in clients if c['index'] == source_index)
-            await inst['client'].delete_series(item_id, delete_files=delete_files)
-    except Exception:
-        logger.exception('Failed to delete library item through Arr')
-    target = return_to if return_to.startswith('/libraries') and not return_to.startswith('//') else '/libraries'
-    return RedirectResponse(target, status_code=303)
+        result = await library_actions.execute(db, confirmation, mode, user.username)
+    except ValueError as exc: raise HTTPException(409, str(exc))
+    except Exception: raise HTTPException(409, 'Deletion could not be confirmed. Check the source before retrying.')
+    scheduler.add_job(scheduled_library_inventory, 'date', run_date=datetime.utcnow(), id='inventory-after-delete', replace_existing=True)
+    return RedirectResponse('/libraries?' + urlencode({'notice': result['title'] + ': files deleted' if mode == 'files_future' else result['title'] + ': removed'}), status_code=303)
+
+
+@app.post('/libraries/streaming/refresh')
+async def library_streaming_refresh(request: Request, db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin: raise HTTPException(403, 'Admin required')
+    try: job_engine.enqueue(db, 'streaming-availability', actor=user.username, options=dict(full=True))
+    except ValueError as exc: raise HTTPException(409, str(exc))
+    return RedirectResponse('/libraries', status_code=303)
 
 
 @app.post('/libraries/manage/monitor')
@@ -2905,6 +3049,215 @@ async def set_library_item_monitoring(
         logger.exception('Failed to update library monitoring through Arr')
     target = return_to if return_to.startswith('/libraries') and not return_to.startswith('//') else '/libraries'
     return RedirectResponse(target, status_code=303)
+
+
+def library_audit_payload(db, source='all', page=1, target_mbps=None):
+    storage = library_audit.state(db, 'storage')
+    health = library_audit.state(db, 'health')
+    result = {'page': 1, 'pages': 1, 'candidate_count': 0, 'storage': None, 'health': health, 'source': source, 'sources': [], 'target_mbps': target_mbps}
+    if storage:
+        files = storage.get('files', [])
+        result['sources'] = sorted({f['source'] for f in files} | {v for g in storage.get('duplicates', []) for c in g['copies'] for v in c.get('sources',[c['source']])})
+        files = [f for f in files if source == 'all' or f['source'] == source]
+        efficiency = library_audit.efficiency_report(files, target_mbps)
+        candidates = efficiency['candidates']; library_audit.audit_view({'storage': dict(storage, efficiency=efficiency), 'target_mbps': target_mbps}); pages = max(1,(len(candidates)+49)//50); page=max(1,min(page,pages))
+        efficiency['candidates'] = candidates[(page-1)*50:page*50]
+        result.update(page=page,pages=pages,candidate_count=len(candidates))
+        result['storage'] = {k:v for k,v in storage.items() if k not in ('files','efficiency')}
+        result['storage']['duplicates'] = [g for g in storage['duplicates'] if source == 'all' or any(source in c.get('sources',[c['source']]) for c in g['copies'])]
+        result['storage']['efficiency'] = efficiency
+    if health:
+        result['health'] = {k:v for k,v in health.items() if k != 'observations'}
+    if health:
+        for service in result['health'].get('services', []):
+            for h in service.get('health', []):
+                h['message'] = library_audit.health_message(h.get('source'), h.get('type'))
+                h['action'] = library_audit.health_action(h.get('source'))
+    return result
+
+
+@app.get('/api/libraries/audit')
+def library_audit_api(source: str = 'all', page: int = 1, target_mbps: float | None = None,
+    db: Session = Depends(get_db), context: AuthContext = Depends(require_auth)):
+    require_api_write(context, 'libraries.read')
+    try:
+        return library_audit_payload(db, source, page, target_mbps)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+
+
+async def space_review_payload(db, q='', source='all', kind='all', managed='all', min_gb=None, sort='size', direction='desc', page=1, page_size=50):
+    if not library_service.plex_catalogue(db):await library_summary.summary(db,refresh=True)
+    inventory,errors=await library_service.library_inventory(db,include_usage=False)
+    try:
+        threshold=float(all_settings().get('space_review_min_gb','25')) if min_gb is None else min_gb
+        result=space_review.page(db,inventory,q=q,source=source,kind=kind,managed=managed,min_gb=threshold,sort=sort,direction=direction,page=page,page_size=page_size)
+    except (ValueError,TypeError):raise HTTPException(422,'Invalid space-review filters')
+    if errors:result.update(complete=False,arr_unavailable=True)
+    return result
+
+
+@app.get('/api/libraries/space')
+async def space_review_api(q: str='', source: str='all', kind: str='all', managed: str='all', min_gb: float|None=None, sort: str='size', direction: str='desc', page: int=1, page_size: int=50,
+    db: Session=Depends(get_db), context: AuthContext=Depends(require_auth)):
+    require_api_write(context, 'libraries.read')
+    return await space_review_payload(db,q,source,kind,managed,min_gb,sort,direction,page,page_size)
+
+
+@app.get('/libraries/space',response_class=HTMLResponse)
+async def space_review_page(request: Request,q: str='',source: str='all',kind: str='all',managed: str='all',min_gb: float|None=None,sort: str='size',direction: str='desc',page: int=1,page_size: int=50,db: Session=Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    report=await space_review_payload(db,q,source,kind,managed,min_gb,sort,direction,page,page_size)
+    return templates.TemplateResponse('space_review.html',dict(request=request,user=user,report=report))
+
+
+@app.get('/libraries/audit/report', response_class=HTMLResponse)
+def library_audit_page(request: Request, view: str = 'health', source: str = 'all', page: int = 1, target_mbps: float | None = None, db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin:
+        raise HTTPException(403, 'Admin required')
+    try:
+        payload = library_audit_payload(db, source, page, target_mbps)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return templates.TemplateResponse('library_audit.html', {'request':request, 'user':user, 'payload':payload, 'view': view if view in ('health','duplicates','storage') else 'health'})
+
+
+@app.get('/libraries/audit/duplicates/{group_key}/remove', response_class=HTMLResponse)
+async def duplicate_remove_review(group_key: str, copy: str, request: Request, db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    try:
+        review=await duplicate_actions.inspect(db,group_key,copy)
+    except ValueError as exc:
+        return RedirectResponse('/libraries/audit/report?'+urlencode({'view':'duplicates','error':str(exc)}),status_code=303)
+    except Exception:
+        return RedirectResponse('/libraries/audit/report?'+urlencode({'view':'duplicates','error':'Could not check the live copies. Refresh and try again.'}),status_code=303)
+    return templates.TemplateResponse('duplicate_remove.html',dict(request=request,user=user,review=review,confirmation=duplicate_actions.token(review)))
+
+
+@app.post('/libraries/audit/duplicates/review', response_class=HTMLResponse)
+async def duplicate_batch_review(request: Request, db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    form=await request.form(); selections=[]
+    for name,value in form.multi_items():
+        if str(name).startswith('copy:') and value=='delete':
+            parts=str(name).split(':')
+            if len(parts)!=3:raise HTTPException(422,'Invalid selection')
+            selections.append((parts[1],parts[2]))
+    try:
+        reviews=await duplicate_actions.review_many(db,selections)
+    except Exception as exc:
+        message=str(exc) if isinstance(exc,ValueError) else 'Could not check the live copies. Try again.'
+        return templates.TemplateResponse('library_audit.html',dict(request=request,user=user,payload=library_audit_payload(db,form.get('source','all')),view='duplicates',bulk_error=message,selected_deletions={':'.join(s) for s in selections}),status_code=422)
+    return templates.TemplateResponse('duplicate_batch.html',dict(request=request,user=user,reviews=reviews,total_bytes=sum(r['target']['size'] for r in reviews),confirmation=duplicate_actions.batch_token(reviews)))
+
+
+def refresh_inventory_after_delete(db):
+    cached=library_audit.state(db,'inventory-summary')
+    if cached:library_audit.save(db,'inventory-summary',dict(cached,refresh_requested=True))
+    if scheduler.running:
+        scheduler.add_job(scheduled_library_inventory,'date',run_date=datetime.utcnow(),id='inventory-after-delete',replace_existing=True)
+
+
+@app.post('/libraries/audit/duplicates/remove-batch')
+async def duplicate_batch_remove(request: Request, confirmation: str = Form(...), confirm: str = Form(''), db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    if confirm!='delete':raise HTTPException(422,'Confirm the batch deletion')
+    try:
+        count=await duplicate_actions.remove_many(db,confirmation,actor=user.username)
+    except Exception as exc:
+        refresh_inventory_after_delete(db)
+        message=str(exc) if isinstance(exc,ValueError) else 'Batch not confirmed. Refresh the scan before retrying.'
+        return RedirectResponse('/libraries/audit/report?'+urlencode({'view':'duplicates','error':message}),status_code=303)
+    refresh_inventory_after_delete(db)
+    return RedirectResponse('/libraries/audit/report?'+urlencode({'view':'duplicates','removed':count}),status_code=303)
+
+
+@app.post('/libraries/audit/duplicates/remove')
+async def duplicate_remove(request: Request, confirmation: str = Form(...), confirm: str = Form(''), db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    if confirm!='delete':raise HTTPException(422,'Confirm the selected file deletion')
+    try:
+        await duplicate_actions.remove(db,confirmation,actor=user.username)
+    except ValueError as exc:
+        return RedirectResponse('/libraries/audit/report?'+urlencode({'view':'duplicates','error':str(exc)}),status_code=303)
+    except Exception:
+        return RedirectResponse('/libraries/audit/report?'+urlencode({'view':'duplicates','error':'Deletion was not confirmed. Refresh the scan before retrying.'}),status_code=303)
+    refresh_inventory_after_delete(db)
+    return RedirectResponse('/libraries/audit/report?view=duplicates&removed=1',status_code=303)
+
+
+@app.post('/libraries/audit/run')
+async def library_audit_run(request: Request, audit: str = Form(...), view: str = Form('health'), db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin:
+        raise HTTPException(403, 'Admin required')
+    job_id = {'health':'library-health','storage':'library-storage'}.get(audit)
+    if not job_id: raise HTTPException(422, 'Unknown audit')
+    try: job_engine.enqueue(db, job_id, actor=user.username)
+    except ValueError as exc: raise HTTPException(409, str(exc))
+    return RedirectResponse('/libraries/audit/report?' + urlencode({'view':view if view in ('health','duplicates','storage') else 'health', 'running':audit}), status_code=303)
+
+
+@app.get('/api/libraries/replacements')
+async def replacements_api(q: str='', source: str='all', min_gb: float=Query(0,ge=0,le=100000), managed: str='all', db: Session = Depends(get_db), context: AuthContext = Depends(require_auth)):
+    require_api_write(context, 'libraries.read')
+    return await replacements.current_payload(db,q=q,source=source,min_gb=min_gb,managed=managed)
+
+
+@app.get('/libraries/replacements/jobs', response_class=HTMLResponse)
+def replacement_jobs_page(request: Request, view: str='pending', db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    operations=replacement_tracking.summary(db)
+    view=view if view in ('pending','complete','all') else 'pending'
+    operations['rows']=[t for t in operations['rows'] if view=='all' or (t['status']=='Imported')==(view=='complete')]
+    return templates.TemplateResponse('replacement_jobs.html',dict(request=request,user=user,view=view,operations=operations,approval=library_audit.state(db,replacements.KEY+'-approval') or {}))
+
+
+@app.get('/libraries/replacements', response_class=HTMLResponse)
+async def replacements_page(request: Request, q: str='', source: str='all', min_gb: float=Query(0,ge=0,le=100000), managed: str='all', db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    return templates.TemplateResponse('replacements.html',dict(request=request,user=user,report=await replacements.current_payload(db,q=q,source=source,min_gb=min_gb,managed=managed)))
+
+
+@app.post('/libraries/replacements/scan')
+async def replacements_scan(request: Request, q: str='', source: str='all', min_gb: float=Query(0,ge=0,le=100000), managed: str='all', db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    try:
+        job_engine.enqueue(db, 'compact-replacements', actor=user.username, options=dict(q=q,source=source,min_gb=min_gb,managed=managed))
+    except ValueError as exc: raise HTTPException(409, str(exc))
+    return RedirectResponse('/libraries/replacements?'+urlencode(dict(q=q,source=source,min_gb=min_gb,managed=managed)),status_code=303)
+
+
+@app.post('/libraries/replacements/review', response_class=HTMLResponse)
+async def replacements_review(request: Request, db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    form=await request.form()
+    try:rows=replacements.selections(db,form.getlist('selection'))
+    except ValueError as exc:raise HTTPException(422,str(exc))
+    return templates.TemplateResponse('replacements_review.html',dict(request=request,user=user,rows=rows,confirmation=replacements.token(rows),saving_bytes=sum(r['candidate']['saving_bytes'] for r in rows)))
+
+
+@app.post('/libraries/replacements/approve')
+async def replacements_approve(request: Request, confirmation: str = Form(...), confirm: str = Form(''), db: Session = Depends(get_db)):
+    user=current_user(request,db)
+    if not user or not user.is_admin:raise HTTPException(403,'Admin required')
+    if confirm!='replace':raise HTTPException(422,'Confirm the selected replacements.')
+    try:
+        queue_replacement_approval(db, confirmation, user.username)
+    except Exception as exc:
+        message=str(exc) if isinstance(exc,ValueError) else 'Approval expired or could not be checked. Review again.'
+        return RedirectResponse('/libraries/replacements?'+urlencode({'error':message}),status_code=303)
+    return RedirectResponse('/libraries/replacements/jobs',status_code=303)
 
 
 @app.get('/libraries/{section_id}', response_class=HTMLResponse)

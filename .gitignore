@@ -10,3 +10,7 @@ __pycache__/
 art-cache/
 *.db
 docs/AI_CODEBASE_NOTES.md
+
+._*
+validation-logs/
+imports/

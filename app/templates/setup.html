@@ -4,7 +4,7 @@
   <div class="setup-copy"><p class="eyebrow">Setup wizard</p><h1>{{ "Reconnect Plex" if reconnecting else "Connect Plex" }}</h1><p class="muted">Sign in with Plex, then choose a server.</p></div>
   <article class="setup-card primary-setup-card">
     <div class="setup-step"><span>1</span><div><h2>Sign in with Plex</h2><p class="muted">Plex opens in a separate sign-in window.</p></div></div>
-    {% if plex_auth_url %}<button class="button" id="plexSignin" data-url="{{ plex_auth_url }}">{{ "Reconnect with Plex" if reconnecting else "Sign in with Plex" }}</button>{% else %}<p class="muted">Plex is already connected.</p><a class="mini link-mini" href="/setup?reconnect=1">Reconnect Plex</a>{% endif %}
+    {% if plex_auth_url %}<button class="button" id="plexSignin" data-url="{{ plex_auth_url }}">{{ "Reconnect with Plex" if reconnecting else "Sign in with Plex" }}</button>{% else %}<p class="muted">{% if configured %}Plex is already connected.{% else %}Plex sign-in is unavailable. Check connectivity and try again.{% endif %}</p><a class="mini link-mini" href="/setup?reconnect=1">Reconnect Plex</a>{% endif %}
     <div class="setup-step"><span>2</span><div><h2>Server selection</h2><p class="muted">After sign in, choose the Plex server to use.</p></div></div>
     <p class="muted pulse-note" id="plexStatus">Waiting for Plex approval…</p><form method="post" action="/setup/reset-plex"><button class="mini link-mini" type="submit">Start with a fresh Plex pin</button></form>
   </article>
