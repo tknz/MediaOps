@@ -105,7 +105,7 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(self.client.post('/libraries/audit/run',data={'audit':'storage'},headers={'Origin':'http://testserver'}).status_code,403)
 
     def test_overview_uses_same_plex_inventory_in_html_and_api(self):
-        inventory=dict(schema_version=4,provider='Plex',complete=True,checked_at=datetime.utcnow().isoformat(),errors=[],total_bytes=28_000_000_000_000,movies=1382,shows=185,episodes=8300,tracks=23909,videos=231,photos=0,sources=[dict(source='Music',kind='artist',tracks=23909,bytes=800_000_000_000)])
+        inventory=dict(schema_version=main.library_summary.SCHEMA_VERSION,streamed_bytes=500,provider='Plex',complete=True,checked_at=datetime.utcnow().isoformat(),errors=[],total_bytes=28_000_000_000_000,movies=1382,shows=185,episodes=8300,tracks=23909,videos=231,photos=0,sources=[dict(source='Music',kind='artist',tracks=23909,bytes=800_000_000_000)])
         save(self.db,'inventory-summary',inventory)
         with patch.object(main,'current_user',return_value=self.user):
             html=self.client.get('/admin?period=30d')
