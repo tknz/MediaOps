@@ -1,8 +1,7 @@
-name: Publish MediaOps 0.4.0 release
+name: Publish MediaOps 0.4.1 release
 on:
   push:
-    branches: [main]
-    paths: ['docs/releases/0.4.0.md']
+    tags: ['v0.4.1']
 permissions:
   contents: write
 jobs:
@@ -17,8 +16,8 @@ jobs:
         run: |
           set -eu
           repo="$GITHUB_REPOSITORY"
-          test "$(gh api "repos/$repo/git/ref/tags/v0.4.0" --jq .object.sha)" = d9193ed90b4987d54a18af3515c6a2dd80853f30
-          if gh release view v0.4.0 --repo "$repo" >/dev/null 2>&1; then exit 0; fi
-          gh api "repos/$repo/contents/docs/releases/0.4.0.md?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > notes.md
+          test "$(gh api "repos/$repo/git/ref/tags/v0.4.1" --jq .object.sha)" = "$GITHUB_SHA"
+          if gh release view v0.4.1 --repo "$repo" >/dev/null 2>&1; then exit 0; fi
+          gh api "repos/$repo/contents/docs/releases/0.4.1.md?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > notes.md
           test -s notes.md
-          gh release create v0.4.0 --verify-tag --repo "$repo" --notes-file notes.md --title 'MediaOps 0.4.0 — Plex library sources'
+          gh release create v0.4.1 --verify-tag --repo "$repo" --notes-file notes.md --title 'MediaOps 0.4.1 — Playback history and library labels'

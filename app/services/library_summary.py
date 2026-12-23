@@ -9,7 +9,7 @@ from .settings_store import all_settings
 
 _lock = asyncio.Lock()
 from . import library_sources as origins
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 async def plex_items(client, library, media_type):
     start = 0
@@ -26,10 +26,34 @@ async def plex_items(client, library, media_type):
 def identity(node, library):
     return node.get('guid') or (library['key'], node.get('ratingKey'))
 
+async def available_parts(client, node, parts):
+    """Verify missing-size versions against Plex before excluding obsolete references."""
+    rating = node.get('ratingKey') or ''
+    if not rating.isdigit() or not any(p.get('id') and not p.get('size') for p in parts):
+        return parts
+    try:
+        xml = await audit.read(client, '/library/metadata/' + rating, checkFiles=1)
+        checked = {p.get('id'):p for item in ET.fromstring(xml) if item.get('ratingKey') == rating
+                   for p in item.findall('./Media/Part') if p.get('id')}
+    except Exception:
+        return parts
+    available = []
+    for part in parts:
+        verified = checked.get(part.get('id'))
+        if verified is not None and verified.get('file') == part.get('file') and not part.get('size'):
+            if verified.get('exists') == '0':
+                continue
+            if verified.get('size'):
+                part.set('size', verified.get('size'))
+        available.append(part)
+    return available
+
+
 async def plex_summary(values):
     client = PlexClient(ServiceConfig(url=values['plex_server_url'], token=values['plex_server_token']))
     libraries = await client.libraries()
     rows = [origins.describe(lib, values.get('_overrides')) for lib in libraries]
+    history_index = {}
     limit = asyncio.Semaphore(3)
     async def scan(library):
         async with limit:
@@ -43,6 +67,7 @@ async def plex_summary(values):
                 shows = {};show_owners={}
                 if kind == 'show':
                     async for node in plex_items(client, library, 2):
+                        origins.remember_item(history_index, node, section, section['storage'])
                         shows[node.get('ratingKey')] = identity(node, library)
                         show_owners[node.get('ratingKey')] = plex_owner(node,'show')
                     result['catalogue_owners'].extend(show_owners.values())
@@ -53,15 +78,20 @@ async def plex_summary(values):
                         if kind=='show':owner['title']=node.get('grandparentTitle') or owner['title']
                         result['catalogue_owners'].append(owner)
                     owner['last_viewed_at']=max(owner['last_viewed_at'],int(node.get('lastViewedAt') or 0))
-                    parts = node.findall('./Media/Part')
+                    original = node.findall('./Media/Part')
+                    parts = await available_parts(client, node, original)
+                    if original and not parts:
+                        continue
                     paths = [p.get('file') for p in parts if p.get('file')]
                     if not paths:
                         result['errors'].append(dict(source=library['title'], error='Media without file metadata')); continue
+                    for path in paths:
+                        origins.remember_item(history_index, node, section, origins.storage_for(path, rows, section))
                     for part in parts:
                         path = part.get('file'); size = part.get('size')
                         if not path:
                             result['errors'].append(dict(source=library['title'], error='Missing file path')); continue
-                        if size is None:
+                        if not size:
                             result['errors'].append(dict(source=library['title'], error='Missing file size'))
                             result['paths'].setdefault(path, 0)
                             continue
@@ -69,7 +99,7 @@ async def plex_summary(values):
                         result['paths'][path] = max(result['paths'].get(path,0),int(size))
                     for media in node.findall('Media'):
                         for part in media.findall('Part'):
-                            if part.get('file') and part.get('size') is not None:
+                            if part in parts and part.get('file') and part.get('size'):
                                 result['catalogue_files'].append(plex_file(node,media,part,library,owner))
                     if kind == 'movie': result['videos' if personal else 'movies'].add(identity(node,library))
                     elif kind == 'show':
@@ -116,7 +146,7 @@ async def plex_summary(values):
     shared = sorted((titles[k] for k,types in copies.items() if {'local','streamed'} <= types), key=lambda x:x['title'].casefold())
     return dict(checked_at=datetime.utcnow().isoformat(),provider='Plex',sources=sources,errors=errors,complete=not errors,
         shared_movies=len(shared), _shared=shared,
-        _sections=libraries, streamed_bytes=sum(streamed.values()), streamed_files=len(streamed),
+        _history_index=history_index, _sections=libraries, streamed_bytes=sum(streamed.values()), streamed_files=len(streamed),
         total_bytes=sum(paths.values()),file_count=len(paths),movies=len(sets['movies']),shows=len(sets['shows']),episodes=len(sets['episode_paths']),
         tracks=len(sets['tracks']),videos=len(sets['videos']),photos=len(sets['photos']),
         _catalogue=dict(checked_at=datetime.utcnow().isoformat(),complete=not errors,errors=errors,files=list(catalogue_files.values()),owners=list(catalogue_owners.values())))
@@ -186,6 +216,9 @@ async def summary(db, values=None, *, refresh=False):
             report = dict(cached,errors=report['errors'],complete=False,refresh_failed=True,has_complete_snapshot=True)
             audit.save(db,'inventory-summary',report)
             return report
+        history_index = report.pop('_history_index', {})
+        if report['complete'] or sizes_only:
+            report['history_matched'] = origins.fill_history(db, history_index)
         report['sizes_only'] = sizes_only
         report['schema_version'] = SCHEMA_VERSION
         if '_shared' in report:

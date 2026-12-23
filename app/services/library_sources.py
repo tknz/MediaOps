@@ -97,3 +97,43 @@ def protected(path, rows):
 def local_files(db, files):
     rows = sections(db)
     return [f for f in files if f.get('storage') != 'streamed' and not protected(f.get('path'), rows)]
+
+
+def remember_item(index, node, section, storage):
+    """A Plex item ID can occur in multiple pages or point to multiple versions."""
+    key, kind = node.get('ratingKey'), node.get('type')
+    if not key or not kind:
+        return
+    identity = (str(key), kind)
+    value = (section['key'], section['uuid'], section['title'], storage)
+    if index.setdefault(identity, value) != value:
+        index[identity] = None
+
+
+def fill_history(db, index):
+    """Fill missing attribution only for unambiguous Plex IDs and compatible media types."""
+    from sqlalchemy import select
+    from ..models import PlexSession as Play
+
+    if not index:
+        return 0
+    query = select(Play.id, Play.rating_key, Play.media_type, Play.grandparent_rating_key,
+                   Play.library_key, Play.library_uuid).where(
+        Play.library.is_(None), Play.source.in_(['plex-live', 'tautulli']))
+    updates = []
+    for row in db.execute(query):
+        item = (row.rating_key, row.media_type)
+        match = index.get(item)
+        if item not in index and row.media_type == 'episode':
+            match = index.get((row.grandparent_rating_key, 'show'))
+        if not match:
+            continue
+        key, uuid, title, storage = match
+        if (row.library_key and row.library_key != key) or (row.library_uuid and row.library_uuid != uuid):
+            continue
+        updates.append(dict(id=row.id, library_key=key, library_uuid=uuid or None,
+                            library=title, storage=storage))
+    if updates:
+        db.bulk_update_mappings(Play, updates)
+        db.commit()
+    return len(updates)

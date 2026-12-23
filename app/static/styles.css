@@ -196,3 +196,6 @@ button,input,select,textarea{font:inherit}.settings-hero{margin-bottom:16px}.set
 .source-tag.streamed{color:var(--green)}
 .source-tag.dvr{color:var(--accent)}
 @media(max-width:980px){.source-row{grid-template-columns:repeat(2,minmax(0,1fr))}.source-row>div{grid-column:1/-1}}
+.poster-grid .played-library,.poster-ribbon .played-library{display:block;color:var(--blue);font-size:.76rem;font-weight:650;line-height:1.3;overflow-wrap:anywhere}
+.poster-ribbon a{position:relative}
+.poster-ribbon .played-library{position:absolute;bottom:3px;left:0;right:0;background:rgba(7,11,16,.9);color:var(--ink);padding:4px 2px;border-radius:0 0 10px 10px;font-size:.65rem;text-align:center}

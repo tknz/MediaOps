@@ -111,7 +111,7 @@
     return `<article class="stream-card">
       <div class="art"${art}></div>
       <div class="stream-body">
-        <p class="eyebrow">${esc(s.user)} · ${esc(s.state)} · ${esc(s.library || 'Unknown library')} · ${esc((s.storage || 'unknown').toUpperCase())}</p>
+        <p class="eyebrow">${esc(s.user)} · ${esc(s.state)}${s.library ? ' · '+esc(s.library) : ''}${s.storage && s.storage !== 'unknown' ? ' · '+esc(s.storage.toUpperCase()) : ''}</p>
         <h2>${esc(streamTitle(s))}</h2>
         ${subhead(s)}
         <div class="progress"><span style="width:${progress}%"></span></div>

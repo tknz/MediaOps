@@ -23,7 +23,7 @@
 <article class="stream-card">
   <div class="art"{% if s.thumb %} style="background-image:url('/plex-image?path={{ s.thumb|urlencode }}')"{% endif %}></div>
   <div class="stream-body">
-    <p class="eyebrow">{{ s.user }} · {{ s.state }} · {{ s.library or 'Unknown library' }} · {{ s.storage|upper }}</p>
+    <p class="eyebrow">{{ s.user }} · {{ s.state }}{% if s.library %} · {{ s.library }}{% if s.storage and s.storage != 'unknown' %} · {{ s.storage|upper }}{% endif %}{% endif %}</p>
     <h2>{% if s.grandparent_title %}{{ s.grandparent_title }}{% else %}{{ s.title }}{% endif %}</h2>
     {% if s.grandparent_title %}<p class="subhead">{{ s.parent_title }} · {{ s.title }}</p>{% endif %}
     <div class="progress"><span style="width:{% if s.duration %}{{ ((s.view_offset / s.duration) * 100)|round|int }}{% else %}0{% endif %}%"></span></div>
@@ -87,5 +87,5 @@
   </div>
 </section>
 </div>
-<script src="/static/live.js?v=040-sources" defer></script>
+<script src="/static/live.js?v=041-sources" defer></script>
 {% endblock %}

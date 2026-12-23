@@ -76,3 +76,42 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(plex_file_actions,'selected',return_value=files[-1]):
             with self.assertRaisesRegex(ValueError,'Streamed'):
                 await plex_file_actions.inspect(self.db,'1',plex=client)
+
+    async def test_missing_size_requires_confirmed_missing_part(self):
+        from xml.etree import ElementTree as ET
+        node = ET.fromstring('<Video ratingKey="45"><Media><Part id="1" file="/old"/><Part id="2" file="/new" size="50"/></Media></Video>')
+        parts = node.findall('./Media/Part')
+        client = AsyncMock()
+        client.get.return_value = '<MediaContainer><Video ratingKey="45"><Media><Part id="1" file="/old" exists="0"/></Media></Video></MediaContainer>'
+        self.assertEqual(await library_summary.available_parts(client,node,parts), [parts[1]])
+        client.get.assert_awaited_once_with('/library/metadata/45',checkFiles=1)
+        client.get.return_value = client.get.return_value.replace('/old','/different')
+        self.assertEqual(await library_summary.available_parts(client,node,parts), parts)
+        client.get.side_effect = TimeoutError()
+        self.assertEqual(await library_summary.available_parts(client,node,parts), parts)
+
+    def test_backfill_only_unique_keys_and_keep_existing(self):
+        index = {}
+        a,b = sources.sections(self.db)
+        for key, section in [('1',a), ('2',a), ('2',b), ('3',b)]:
+            sources.remember_item(index, dict(ratingKey=key,type='movie'),section,section['storage'])
+        for key, kind, section in [('1','movie',None),('2','movie',None),('3','movie','1'),('3','clip',None)]:
+            active = plex_events.upsert_active_from_live(self.db,dict(session_key=kind+key,rating_key=key,type=kind,library_key=section))
+            plex_events.finalize_session(self.db,active)
+        self.assertEqual(sources.fill_history(self.db,index),1)
+        self.assertEqual(sources.fill_history(self.db,index),0)
+        self.assertEqual([r.library for r in self.db.query(main.PlexSession).order_by(main.PlexSession.id)],['Movies',None,'Movies',None])
+
+    def test_overview_labels_and_size_only_warning(self):
+        from datetime import datetime
+        active = plex_events.upsert_active_from_live(self.db, dict(session_key='test', library_key='2', type='movie', title='Fixture'))
+        row = plex_events.finalize_session(self.db, active)
+        row.thumb_path = '/library/metadata/1/thumb'
+        library_audit.save(self.db, 'inventory-summary', dict(schema_version=library_summary.SCHEMA_VERSION,
+            complete=False, sizes_only=True, checked_at=datetime.utcnow().isoformat(), sources=[],
+            errors=[dict(source='TV', error='Missing file size')]))
+        with patch.object(main,'current_user',return_value=SimpleNamespace(is_admin=True,username='admin')), patch.object(main,'ensure_art_cached',AsyncMock(return_value='thumb')):
+            html = self.client.get('/admin').text
+            self.assertIn('class="played-library">Movies (Streamed)', html)
+            self.assertNotIn('Partial inventory',html)
+            self.assertNotIn('Missing file size',html)

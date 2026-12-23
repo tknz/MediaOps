@@ -10,7 +10,7 @@
 </section>
 <p class="muted">All libraries · Plex file sizes, counted once per path. Streamed sizes are excluded from local totals. Movie overlap uses matching Plex GUIDs.</p>
 {% else %}<p class="panel">Waiting for a source-aware inventory scan.</p>{% endif %}
-{% if inventory.refresh_requested or inventory.refresh_failed or inventory.complete == false %}<p class="panel">{% if inventory.sizes_only and not inventory.refresh_failed %}Plex omitted some file sizes. Byte totals exclude those files.{% else %}Inventory is incomplete or awaiting refresh. Counts may be stale.{% endif %}</p>{% endif %}
+{% if inventory.refresh_failed or (inventory.complete == false and not inventory.sizes_only) %}<p class="panel">Some libraries could not be refreshed. Showing the last available totals.</p>{% endif %}
 <section class="panel"><div class="source-links">
 {% for k,name in [('', 'All libraries'),('local','Local'),('streamed','Streamed'),('dvr','DVR')] %}<a href="?storage={{ k }}" {% if storage==k %}aria-current="page"{% endif %}>{{ name }}</a>{% endfor %}
 </div>
