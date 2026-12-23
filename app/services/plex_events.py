@@ -4,6 +4,13 @@ from sqlalchemy.orm import Session
 from ..models import ActivePlexSession, PlexSession
 
 
+def observe_state(row: ActivePlexSession, now: datetime) -> None:
+    if row.state == 'paused':
+        elapsed = max(0, int((now - row.last_seen_at).total_seconds()))
+        row.paused_seconds = (row.paused_seconds or 0) + elapsed
+    row.last_seen_at = now
+
+
 def upsert_active_from_live(db: Session, data: dict) -> ActivePlexSession:
     now = datetime.utcnow()
     key = str(data.get('session_key') or data.get('session_id'))
@@ -59,7 +66,7 @@ def upsert_active_from_live(db: Session, data: dict) -> ActivePlexSession:
         )
         db.add(row)
     else:
-        row.last_seen_at = now
+        observe_state(row, now)
         for field, value in values.items():
             if value is not None:
                 setattr(row, field, value)
@@ -72,8 +79,9 @@ def _history_source_id(active: ActivePlexSession) -> str:
     return f'{active.session_key}:{started}'
 
 
-def finalize_session(db: Session, active: ActivePlexSession) -> PlexSession | None:
-    stopped = datetime.utcnow()
+def finalize_session(db: Session, active: ActivePlexSession, *, stopped: datetime | None = None) -> PlexSession | None:
+    stopped = stopped or datetime.utcnow()
+    observe_state(active, stopped)
     watched = max(0, int((stopped - active.started_at).total_seconds()) - int(active.paused_seconds or 0))
     source_id = _history_source_id(active)
     existing = db.scalar(select(PlexSession).where(PlexSession.source == 'plex-live', PlexSession.source_id == source_id))
@@ -122,6 +130,7 @@ def reconcile_live_sessions(db: Session, sessions: list[dict]) -> tuple[int, int
     finalized = 0
     for active in db.scalars(select(ActivePlexSession)).all():
         if active.session_key not in seen:
-            finalize_session(db, active)
+            # A missing session has no stop event. Use the last confirmed observation.
+            finalize_session(db, active, stopped=active.last_seen_at)
             finalized += 1
     return len(seen), finalized

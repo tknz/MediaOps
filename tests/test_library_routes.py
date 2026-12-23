@@ -38,7 +38,7 @@ class RouteTests(unittest.TestCase):
         with patch.object(main,'current_user',return_value=SimpleNamespace(is_admin=False)):
             self.assertEqual(self.client.get('/libraries/space').status_code,403)
     def test_replacement_scope_roundtrip_and_completion_history(self):
-        from app.services import replacements as r,replacement_tracking as t
+        from app.services import replacements as r
         from test_replacement_tracking import task
         saved=task();saved.update(status='Imported',actual_bytes=10_000_000_000,actual_saving_bytes=50_000_000_000)
         save(self.db,saved['id'],saved)

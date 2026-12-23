@@ -5,7 +5,7 @@
 
   const api = window.MediaOpsApi;
   let state = JSON.parse(boot.textContent || '{}');
-  let busyAction = null;
+  let busyAction = false;
 
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;',
@@ -31,38 +31,10 @@
     };
   }
 
-  function hiddenInputs(payload) {
-    return Object.entries(payload).map(([name, value]) => (
-      `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`
-    )).join('');
-  }
-
-  function submitForm(path, payload) {
-    const form = document.createElement('form');
-    form.method = 'post';
-    form.action = path;
-    form.innerHTML = hiddenInputs({ ...payload, return_to: window.location.pathname + window.location.search });
-    document.body.appendChild(form);
-    form.submit();
-  }
-
-  async function callAction(path, payload, fallbackPath) {
-    try {
-      await api.post(path, payload);
-      await loadData(state.filters, { keepFallback: true });
-    } catch (error) {
-      if (/404|405|Request failed/.test(error.message)) {
-        submitForm(fallbackPath, payload);
-        return;
-      }
-      showNotice(error.message || 'Action failed', 'bad');
-    }
-  }
-
   function actionButtons(item, label) {
     if (!state.user || !state.user.is_admin) return '';
     const key = `${item.kind}:${item.source_index}:${item.id}`;
-    const disabled = busyAction === key || (item.active_viewers || []).length ? ' disabled' : '';
+    const disabled = busyAction || (item.active_viewers || []).length ? ' disabled' : '';
     const monitorLabel = item.monitored ? 'Stop monitoring' : 'Start monitoring';
     return `
       <div class="row-actions">
@@ -317,8 +289,14 @@
     const notice = document.createElement('div');
     notice.className = `panel test-result ${kind || ''}`;
     notice.innerHTML = `<b>${esc(message)}</b>`;
-    root.prepend(notice);
-    setTimeout(() => notice.remove(), 5000);
+    if (kind === 'bad') {
+      notice.setAttribute('role', 'alert');
+      root.prepend(notice);
+      notice.scrollIntoView({ block: 'nearest' });
+    } else {
+      root.prepend(notice);
+      setTimeout(() => notice.remove(), 5000);
+    }
   }
 
   function render() {
@@ -332,7 +310,7 @@
     return Object.fromEntries(data.entries());
   }
 
-  async function loadData(filters, options) {
+  async function loadData(filters) {
     const next = { ...filters };
     try {
       state = await api.get('/api/libraries', next);
@@ -340,10 +318,6 @@
       window.history.replaceState(null, '', `/libraries${api.query(state.filters)}`);
       render();
     } catch (error) {
-      if (options && options.keepFallback) {
-        render();
-        return;
-      }
       window.location.href = `/libraries${api.query(next)}`;
     }
   }
@@ -366,24 +340,27 @@
 
     const item = findItem(button.dataset.key);
     if (!item) return;
-    const key = `${item.kind}:${item.source_index}:${item.id}`;
-    busyAction = key;
-    render();
-
-    if (button.dataset.action === 'monitor') {
-      const monitored = !item.monitored;
-      if (window.confirm(`${monitored ? 'Start monitoring' : 'Stop monitoring'} ${item.title}?`)) {
-        await callAction('/api/libraries/manage/monitor', { ...actionPayload(item), monitored }, '/libraries/manage/monitor');
-      }
-    }
-
     if (button.dataset.action === 'delete') {
       window.location.href = `/libraries/manage/delete-review${api.query(actionPayload(item))}`;
       return;
     }
 
-    busyAction = null;
+    if (button.dataset.action !== 'monitor' || busyAction) return;
+    const monitored = !item.monitored;
+    if (!window.confirm(`${monitored ? 'Start monitoring' : 'Stop monitoring'} ${item.title}?`)) return;
+    busyAction = true;
     render();
+    try {
+      const result = await api.post('/api/libraries/manage/monitor', { ...actionPayload(item), monitored });
+      if (!result?.ok) throw new Error('Monitoring change was not confirmed.');
+    } catch (error) {
+      busyAction = false;
+      render();
+      showNotice(`${error.message} Check monitoring in ${item.source} before retrying.`, 'bad');
+      return;
+    }
+    busyAction = false;
+    await loadData(state.filters);
   });
 
   render();

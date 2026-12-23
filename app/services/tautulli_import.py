@@ -29,6 +29,7 @@ class TautulliImportResult:
     total: int = 0
     pages: int = 0
     message: str = ''
+    ok: bool = False
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -229,11 +230,18 @@ async def import_tautulli_api(
             resp.raise_for_status()
             payload = resp.json().get('response', {})
             if str(payload.get('result', '')).lower() != 'success':
-                return TautulliImportResult(message=payload.get('message') or 'Tautulli API did not return success.')
+                result.message = 'Tautulli rejected the history request. Check the connection and API key.'
+                return result
             data = payload.get('data') or {}
-            rows = data.get('data') or []
-            result.total = _as_int(data.get('recordsFiltered') or data.get('recordsTotal'), result.total)
+            rows = data.get('data')
+            if not isinstance(rows, list):
+                result.message = 'Tautulli returned an invalid history page.'
+                return result
+            result.total = _as_int(data.get('recordsFiltered', data.get('recordsTotal')), result.total)
             if not rows:
+                if start < result.total:
+                    result.message = 'Tautulli history ended before all reported rows were imported.'
+                    return result
                 break
             for row in rows:
                 result.seen += 1
@@ -243,8 +251,12 @@ async def import_tautulli_api(
             db.commit()
             result.pages += 1
             start += len(rows)
-            if len(rows) < page_size or (result.total and start >= result.total):
+            if (result.total and start >= result.total) or (not result.total and len(rows) < page_size):
                 break
+        else:
+            result.message = f'Tautulli history reached the page limit after {result.seen} rows. Import incomplete.'
+            return result
+    result.ok = True
     result.message = f'Imported {result.added} new Tautulli sessions; updated {result.updated}; scanned {result.seen} rows.'
     return result
 
@@ -274,7 +286,7 @@ async def enrich_tautulli_bandwidth(
         .order_by(PlexSession.started_at.desc())
         .limit(limit)
     ).all()
-    result = TautulliImportResult(seen=len(rows), total=len(rows), message='No Tautulli rows needed bandwidth enrichment.')
+    result = TautulliImportResult(seen=len(rows), total=len(rows), message='No Tautulli rows needed bandwidth enrichment.', ok=True)
     if not rows:
         return result
 
@@ -313,5 +325,6 @@ async def enrich_tautulli_bandwidth(
             if done % 250 == 0:
                 db.commit()
         db.commit()
+    result.ok = result.updated > 0
     result.message = f'Enriched bandwidth for {result.updated} of {result.seen} Tautulli history rows.'
     return result

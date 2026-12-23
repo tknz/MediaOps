@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from ..models import MediaRequest, PlexSession
+from ..models import PlexSession
 
 
 def weekly_watch(db: Session, username: str | None = None, weeks: int = 26):

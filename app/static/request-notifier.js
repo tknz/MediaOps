@@ -40,6 +40,15 @@
   let busy = new Set();
   let timer = null;
   let open = false;
+  let loadId = 0;
+  let loadError = '';
+  let actionError = '';
+
+  function setOpen(value){
+    open = value;
+    root.classList.toggle('open', open);
+    root.querySelector('.request-bell').setAttribute('aria-expanded', String(open));
+  }
 
   function estimateText(item){
     const estimate = item.estimate || {};
@@ -56,7 +65,8 @@
   function render(){
     root.hidden = false;
     root.classList.toggle('open', open);
-    const count = items.length;
+    const count = loadError ? '—' : items.length;
+    const warning = actionError ? `<div role="alert">${esc(actionError)}</div>` : '';
     const rows = items.map(item => {
       const seasonText = item.seasons && item.seasons.length ? `S${item.seasons.join(', S')}` : '';
       const meta = [item.type, seasonText, item.requester && item.requester.name, item.status].filter(Boolean).map(esc).join(' · ');
@@ -67,35 +77,45 @@
         ${estimate ? `<div class="request-estimate">${esc(estimate)}</div>` : ''}
         <div class="request-actions"><button data-action="approve"${disabled}>Approve</button><button data-action="decline"${disabled}>Reject</button></div>
       </section>`;
-    }).join('') || '<section class="request-item"><div class="request-meta">No pending Seerr approvals.</div></section>';
-    root.innerHTML = `<button class="request-bell" type="button" data-empty="${count ? 'false' : 'true'}" aria-expanded="${open ? 'true' : 'false'}"><span>Requests</span><b>${count}</b></button><div class="request-tray">${rows}</div>`;
+    }).join('') || `<section class="request-item"><div class="request-meta">${esc(loadError || 'No pending Seerr approvals.')}</div></section>`;
+    root.innerHTML = `<button class="request-bell" type="button" data-empty="${count ? 'false' : 'true'}" aria-expanded="${open ? 'true' : 'false'}"><span>Requests</span><b>${count}</b></button><div class="request-tray">${warning}${rows}</div>`;
   }
 
   async function load(){
+    const id = ++loadId;
     try{
       const response = await fetch('/api/seerr/pending-requests', {cache:'no-store'});
+      if(id !== loadId) return;
       if(response.status === 401 || response.status === 403){ root.hidden = true; return; }
       const payload = await response.json();
-      items = payload.requests || [];
+      if(id !== loadId) return;
+      if(!response.ok || payload.error || !Array.isArray(payload.requests)) throw new Error();
+      loadError = '';
+      items = payload.requests;
       render();
     } catch(e){
+      if(id !== loadId) return;
+      loadError = 'Pending requests unavailable.';
       items = [];
       render();
     } finally {
-      clearTimeout(timer);
-      timer = setTimeout(load, document.hidden ? 60000 : 20000);
+      if(id === loadId){
+        clearTimeout(timer);
+        timer = setTimeout(load, document.hidden ? 60000 : 20000);
+      }
     }
   }
 
   async function act(id, action){
+    actionError = '';
     busy.add(String(id));
     render();
     try{
       const response = await fetch(`/api/seerr/requests/${encodeURIComponent(id)}/${action}`, {method:'POST'});
-      if(!response.ok) throw new Error(`HTTP ${response.status}`);
+      if(!response.ok || !(await response.json()).ok) throw new Error();
       items = items.filter(item => String(item.source_id) !== String(id));
     } catch(e) {
-      window.console && window.console.warn && window.console.warn('Request action failed', e);
+      actionError = `Could not confirm request ${id}. Check Seerr before retrying.`;
     } finally {
       busy.delete(String(id));
       render();
@@ -106,8 +126,7 @@
   root.addEventListener('click', event => {
     const bell = event.target.closest('.request-bell');
     if(bell){
-      open = !open;
-      render();
+      setOpen(!open);
       return;
     }
     const button = event.target.closest('button[data-action]');
@@ -117,9 +136,12 @@
     }
   });
   document.addEventListener('click', event => {
-    if(open && !root.contains(event.target)){
-      open = false;
-      render();
+    if(open && !event.composedPath().includes(root)) setOpen(false);
+  });
+  root.addEventListener('keydown', event => {
+    if(open && event.key === 'Escape'){
+      setOpen(false);
+      root.querySelector('.request-bell').focus();
     }
   });
   document.addEventListener('visibilitychange', () => { if(!document.hidden) load(); });

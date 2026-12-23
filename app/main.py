@@ -16,18 +16,21 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from prometheus_client import CONTENT_TYPE_LATEST
+from .services.metrics import snapshot
 from .config import settings
 from .db import Base, engine, SessionLocal, ensure_schema_extensions
 from .services import replacements, replacement_tracking
 from .models import MediaRequest, PlexSession, User, ActivePlexSession, ActiveDownloadItem, UserPolicy, UserBlock, UserWatchlistItem, AppSetting
-from .services.plex_auth import create_pin, fetch_identity, fetch_pin, fetch_resources, choose_server, choose_connection, plex_auth_url
+from .services.plex_auth import create_pin, fetch_identity, fetch_pin, fetch_resources, choose_connection, plex_auth_url
 from .services.tautulli_import import import_tautulli, import_tautulli_api, enrich_tautulli_bandwidth
 from .services.legacy_requests import import_legacy_requests
 from .services.settings_store import all_settings, configured, set_settings, media_server_label, settings_sources
 from .services.sync import sync_requests
 from .services.clients import PlexClient, RadarrClient, SeerrClient, ServiceConfig, SonarrClient
 from .services.analytics import weekly_watch, decision_breakdown
-from .services.plex_events import upsert_active_from_live, finalize_session, reconcile_live_sessions
+from .services.plex_events import observe_state, upsert_active_from_live, finalize_session, reconcile_live_sessions
 from .services.network_enrichment import reverse_dns, lookup_isp
 from .services.policies import enforce_policies
 from .services.art_cache import ensure_art_cached
@@ -326,30 +329,30 @@ async def scheduled_plex_poll():
 async def scheduled_downloads_poll():
     cfg = all_settings()
     queue = []
+    failed_sources = set()
     if cfg.get('plex_server_url') and cfg.get('plex_server_token'):
         try:
             client = PlexClient(ServiceConfig(url=cfg['plex_server_url'], token=cfg['plex_server_token']))
             queue += await client.background_transcodes()
         except Exception:
-            pass
+            failed_sources.add('Plex transcode')
     for kind in ('radarr','sonarr'):
         for inst in library_service.arr_clients(kind, cfg):
             try:
                 rows = await library_audit.full_queue(inst['client'])
                 queue += [normalise_queue_item(inst['name'], row) for row in rows]
             except Exception:
-                # Preserve the last known queue during a temporary source failure.
-                with SessionLocal() as db:
-                    queue += [download_item_payload(r) for r in active_download_rows(db) if r.source == inst['name']]
+                failed_sources.add(inst['name'])
     with SessionLocal() as db:
-        reconcile_download_queue(db, queue)
+        reconcile_download_queue(db, queue, failed_sources)
         if cfg.get('sabnzbd_url') and cfg.get('sabnzbd_api_key'):
             try:
                 summary, slots = await download_controls.queue(cfg)
                 report = download_controls.snapshot(summary, slots, library_audit.state(db,'download-client'))
                 library_audit.save(db,'download-client',report)
             except Exception:
-                pass
+                failed_sources.add('SABnzbd')
+    return {'error_count': len(failed_sources)}
 
 
 def _bounded_int(value, default: int, minimum: int, maximum: int) -> int:
@@ -480,18 +483,13 @@ def set_app_setting(db: Session, key: str, value: str, *, is_secret: bool = Fals
     db.commit()
 
 
-def tautulli_import_ok(result) -> bool:
-    message = result.message or ''
-    return bool(message and not message.startswith('Tautulli URL') and not message.startswith('Tautulli API did not'))
-
-
 @job_engine.tracked('tautulli-history')
 async def tautulli_initial_sync_job(fingerprint: str, url: str, api_key: str) -> None:
     with SessionLocal() as db:
         set_app_setting(db, TAUTULLI_BOOTSTRAP_STATUS_KEY, 'Syncing Tautulli history and bandwidth estimates...')
         try:
             imported = await import_tautulli_api(db, url, api_key, full=False)
-            if not tautulli_import_ok(imported):
+            if not imported.ok:
                 raise RuntimeError(imported.message or 'Tautulli import failed')
             enriched = await enrich_tautulli_bandwidth(db, url, api_key)
             set_app_setting(db, TAUTULLI_BOOTSTRAP_FINGERPRINT_KEY, fingerprint)
@@ -501,8 +499,9 @@ async def tautulli_initial_sync_job(fingerprint: str, url: str, api_key: str) ->
                 f'Tautulli sync complete. {imported.message} {enriched.message}',
             )
         except Exception as exc:
-            logger.exception('Initial Tautulli sync failed')
+            db.rollback()
             set_app_setting(db, TAUTULLI_BOOTSTRAP_STATUS_KEY, f'Tautulli sync failed: {exc.__class__.__name__}')
+            raise RuntimeError('Initial Tautulli sync failed') from None
 
 
 def maybe_schedule_initial_tautulli_sync(db: Session, values: dict[str, str]) -> str:
@@ -589,6 +588,31 @@ def healthz():
     return {'ok': True}
 
 
+@app.get('/readyz', include_in_schema=False)
+def ready():
+    if not scheduler.running:
+        return JSONResponse({'ok': False}, status_code=503)
+    try:
+        with SessionLocal() as db:
+            db.execute(select(1))
+    except SQLAlchemyError:
+        return JSONResponse({'ok': False}, status_code=503)
+    return {'ok': True}
+
+
+@app.get('/metrics', include_in_schema=False)
+def metrics(request: Request):
+    token = settings.metrics_token.strip()
+    if not token:
+        raise HTTPException(status_code=404)
+    scheme, _, supplied = request.headers.get('authorization', '').partition(' ')
+    if scheme.lower() != 'bearer' or not hmac.compare_digest(supplied.encode(), token.encode()):
+        raise HTTPException(status_code=401, headers={'WWW-Authenticate': 'Bearer'})
+    with SessionLocal() as db:
+        body = snapshot(db, scheduler.running)
+    return Response(body, headers={'Content-Type': CONTENT_TYPE_LATEST, 'Cache-Control': 'no-store'})
+
+
 def current_user(request: Request, db: Session):
     plex_id = request.session.get('plex_id')
     if not plex_id:
@@ -663,8 +687,7 @@ def graphs_payload(db: Session, username: str | None = None, days: int = 365):
         func.coalesce(func.max(PlexSession.bandwidth_kbps), 0),
     ).where(*filters)).one()
 
-    # Demand chart uses daily buckets for short windows and weekly buckets for the yearly lens,
-    # otherwise 365 tiny bars become visual static and the scale becomes unreadable.
+    # Group the annual view by week to keep bars legible.
     bucket_kind = 'day' if days <= 90 else 'week'
     bucket = func.date_trunc(bucket_kind, PlexSession.started_at)
     demand_rows = db.execute(select(
@@ -1240,7 +1263,7 @@ def normalise_queue_item(source: str, item: dict):
     }
 
 
-def reconcile_download_queue(db: Session, queue: list[dict]) -> tuple[int, int]:
+def reconcile_download_queue(db: Session, queue: list[dict], failed_sources=()) -> tuple[int, int]:
     now = datetime.utcnow()
     seen = set()
     # Collapse Arr's per-episode records into one row per source download.
@@ -1306,7 +1329,7 @@ def reconcile_download_queue(db: Session, queue: list[dict]) -> tuple[int, int]:
     stale = db.scalars(select(ActiveDownloadItem)).all()
     removed = 0
     for row in stale:
-        if row.item_key not in seen:
+        if row.item_key not in seen and row.source not in failed_sources:
             db.delete(row)
             removed += 1
     db.commit()
@@ -1619,11 +1642,7 @@ def overview_library_href(row: PlexSession) -> str:
 
 
 def diverse_media_rows(rows: list[PlexSession], limit: int = 10, *, bucket: str | None = None, max_per_user: int = 2) -> list[PlexSession]:
-    """Pick recent media that represents the library, not only the noisiest watcher.
-
-    First pass is strict: one card per canonical title and at most max_per_user cards per user.
-    Second pass relaxes user spread a little so the rail still fills on quiet days.
-    """
+    """Select unique titles, relaxing the per-user limit to fill empty slots."""
     selected: list[PlexSession] = []
     seen_titles: set[str] = set()
     per_user: dict[str, int] = {}
@@ -2045,7 +2064,7 @@ async def settings_import_tautulli(request: Request, db: Session = Depends(get_d
             cfg.get('tautulli_api_key', ''),
             full=str(form.get('import_mode') or '') == 'full',
         )
-        ok = tautulli_import_ok(result)
+        ok = result.ok
         message = result.message
     except Exception as exc:
         ok = False
@@ -2119,7 +2138,7 @@ async def settings_enrich_tautulli_bandwidth(request: Request, db: Session = Dep
     return_to = str(form.get('return_to') or '/settings')
     try:
         result = await enrich_tautulli_bandwidth(db, cfg.get('tautulli_url', ''), cfg.get('tautulli_api_key', ''))
-        ok = bool(result.updated or result.seen == 0)
+        ok = result.ok
         message = result.message
     except Exception as exc:
         ok = False
@@ -2201,6 +2220,18 @@ def me_page(request: Request, db: Session = Depends(get_db)):
 @app.get('/api/me')
 def me_api(context: AuthContext = Depends(require_auth)):
     return {'user': api_user_payload(context)}
+
+
+@app.get('/api/live-counts')
+def live_counts(request: Request, db: Session = Depends(get_db)):
+    if not current_user(request, db):
+        raise HTTPException(status_code=401)
+    total, paused = db.execute(select(
+        func.count(ActivePlexSession.session_key),
+        func.count().filter(ActivePlexSession.state == 'paused'),
+    )).one()
+    downloads = db.scalar(select(func.count()).select_from(ActiveDownloadItem))
+    return {'playing': total - paused, 'paused': paused, 'downloads': downloads}
 
 
 @app.get('/api/live-summary')
@@ -3307,7 +3338,11 @@ async def plex_webhook(request: Request, db: Session = Depends(get_db)):
     account = payload.get('Account') or {}
     player = payload.get('Player') or {}
     metadata = payload.get('Metadata') or {}
-    session_key = str(metadata.get('sessionKey') or metadata.get('ratingKey') or '')
+    # A rating key identifies shared media. Only the session key matches a Plex poll.
+    key = metadata.get('sessionKey')
+    if type(key) not in (int, str) or not str(key).strip() or len(str(key)) > 128:
+        return JSONResponse({'ok': True, 'event': event, 'ignored': 'missing or invalid session key'})
+    session_key = str(key).strip()
     if event in {'media.play', 'media.resume'}:
         data = {
             'session_key': session_key,
@@ -3331,8 +3366,8 @@ async def plex_webhook(request: Request, db: Session = Depends(get_db)):
     elif event == 'media.pause':
         active = db.get(ActivePlexSession, session_key)
         if active:
+            observe_state(active, datetime.utcnow())
             active.state = 'paused'
-            active.last_seen_at = datetime.utcnow()
             db.commit()
     elif event == 'media.stop':
         active = db.get(ActivePlexSession, session_key)

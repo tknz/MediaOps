@@ -13,7 +13,7 @@
   const isAdmin=page.dataset.admin==='true';
   let timer=null;
   let inFlight=null;
-  let lastSignature='';
+  let lastSignature=null;
 
   const text=value=>value == null ? '' : String(value);
   const esc=value=>text(value).replace(/[&<>"']/g, char=>({

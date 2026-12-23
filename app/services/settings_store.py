@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import os
 import shlex
+from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from ..config import settings
@@ -280,12 +281,20 @@ def _write_config(values: dict[str, str], path: Path) -> None:
             continue
         env_key = next((env for env, name in CONFIG_KEYS.items() if name == key), key.upper())
         lines.append(f'{env_key}={_quote(value)}')
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('\n'.join(lines).rstrip() + '\n')
+    # Keep the old file readable until the complete private copy is ready.
+    staging = NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                 prefix=f'.{path.name}.', delete=False)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with staging:
+            staging.write('\n'.join(lines).rstrip() + '\n')
+            staging.flush()
+            os.fsync(staging.fileno())
+        os.replace(staging.name, path)
+    except BaseException:
+        Path(staging.name).unlink(missing_ok=True)
+        raise
 
 
 def set_settings(values: dict[str, str]) -> None:

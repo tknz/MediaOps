@@ -1,7 +1,7 @@
 import copy
 import unittest
 from unittest.mock import AsyncMock,patch
-from sqlalchemy import create_engine,select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from app.db import Base
 from app.models import LibraryAuditState
@@ -128,7 +128,7 @@ class CurrentInventoryTests(unittest.IsolatedAsyncioTestCase):
         old=self.ready();entry=t.reserve(self.db,[old],'admin')[0]
         m=movie();m['path']='/movies/Hellboy (2019)';c=AsyncMock();c.movies.return_value=[m];c.get.return_value=[]
         a.save(self.db,'plex-file-catalogue',dict(files=[self.plex_file(m)],complete=True))
-        # Irishman case: durable task exists but no cached search row.
+        # The search cache expired before the task finished.
         a.save(self.db,r.KEY,dict(rows=[],status='complete',done=0))
         t.save(self.db,entry,status='Downloading',attempted=True)
         with patch.object(r.libraries,'arr_clients',return_value=[dict(index=0,name='Main',client=c)]):

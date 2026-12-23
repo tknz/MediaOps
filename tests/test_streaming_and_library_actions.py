@@ -5,10 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from fastapi.testclient import TestClient
 from app.db import Base
-from app import main
-from app.api_auth import AuthContext
 from app.services import library_actions as actions, streaming_availability as streaming, libraries as lib
 from app.services.library_audit import save, state
 

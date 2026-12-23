@@ -22,7 +22,8 @@
     const contentType = response.headers.get('content-type') || '';
     const payload = contentType.includes('application/json') ? await response.json() : null;
     if (!response.ok) {
-      const message = payload && payload.error ? payload.error : `Request failed: ${response.status}`;
+      const detail = payload?.error || payload?.detail;
+      const message = typeof detail === 'string' ? detail : `Request failed: ${response.status}`;
       throw new Error(message);
     }
     return payload;

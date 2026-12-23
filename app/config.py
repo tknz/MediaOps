@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     local_auth_username: str = ''
     local_auth_password_hash: str = ''
     sync_interval_minutes: int = 60
+    metrics_token: str = ''
     api_admin_token: str = ''
     api_tokens: str = ''
     plex_webhook_token: str = ''

@@ -63,7 +63,6 @@ async def sync_requests(db: Session) -> int:
             items = payload.get('results', [])
             for item in items:
                 sid = str(item['id'])
-                media = item.get('media') or {}
                 title, fulfilled_bytes = _request_title(item, movie_map, series_map)
                 title = title or f"{item.get('type','media')} #{sid}"
                 requester = item.get('requestedBy') or {}

@@ -1,6 +1,5 @@
 import unittest
 from datetime import datetime
-from unittest.mock import patch,AsyncMock
 from sqlalchemy import create_engine,insert
 from sqlalchemy.orm import Session
 from app.db import Base

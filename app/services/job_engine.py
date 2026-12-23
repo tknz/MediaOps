@@ -83,6 +83,8 @@ def tracked(job_id):
                     raise
                 with SessionLocal() as db:
                     summary = report_summary(db, job_id)
+                    if job_id == 'downloads-poll' and result:
+                        summary['error_count'] = result['error_count']
                     issues = summary.get('complete') is False or summary.get('error_count', 0) or summary.get('issue_count', 0) or summary.get('status') in ('failed', 'stopped', 'interrupted')
                     record(db, job_id, dict(run, status='completed_with_issues' if issues else 'completed', finished_at=stamp(),
                         duration_seconds=round((datetime.utcnow()-datetime.fromisoformat(run['started_at'])).total_seconds(), 3), summary=summary))

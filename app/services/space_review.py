@@ -2,8 +2,8 @@
 from datetime import datetime
 import hashlib
 from urllib.parse import urlencode
-from . import library_audit as audit, replacement_tracking as tracking
-from .libraries import plex_catalogue, normalized_title, format_bytes, enrich_inventory_usage
+from . import replacement_tracking as tracking
+from .libraries import plex_catalogue, normalized_title, enrich_inventory_usage
 
 
 def file_key(path): return hashlib.sha256(str(path).encode()).hexdigest()[:24]

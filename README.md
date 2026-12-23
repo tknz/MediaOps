@@ -184,6 +184,10 @@ For Home Assistant, create the token in `Settings -> Integrations`. For environm
 printf 'mo_%s\n' "$(openssl rand -hex 32)"
 ```
 
+## Monitoring
+
+Run a single worker and replica. Check `/readyz` for scheduler and database readiness. Set a dedicated `METRICS_TOKEN` to enable Prometheus scraping. See [monitoring and the Grafana dashboard](docs/monitoring.md).
+
 ## Home Assistant
 
 MediaOps includes a Home Assistant integration for a live operations dashboard, stream controls, ban actions, active ban visibility, bandwidth, transcodes, and request counters.
@@ -258,9 +262,11 @@ These values are optional fallback paths for mounted legacy database files. They
 
 ## Updating
 
-### Upgrade to 0.2.0
+### Upgrade to 0.3.0
 
-This release adds library audits, file review, tracked background jobs and download queue controls. Season packs now appear once per download. Review destructive actions and automation permissions before granting access.
+Version 0.3.0 adds optional Prometheus metrics, a Grafana dashboard and a readiness probe. It corrects playback accounting, preserves queue data during source outages and prevents automatic retries of monitoring changes. Historical records are unchanged.
+
+Run a single replica and mount the entire `/config` directory. Settings updates now replace the file atomically. If you bind-mount an individual config file, switch to a directory mount before upgrading. The container disables Uvicorn access logs to keep webhook secrets out of request logs.
 
 1. Back up PostgreSQL, the `/config` volume and your private environment file. Record the current image digest. Keep your existing database password and volume names.
 2. Check that `SECRET_KEY` contains at least 32 random characters and `DB_PASSWORD` is set, or supply a complete `DATABASE_URL` for an external database. Rotating the signing key ends all sessions.
@@ -268,14 +274,14 @@ This release adds library audits, file review, tracked background jobs and downl
 4. Check your port binding if you replace the Compose file. Set `TZ` to an IANA time zone for dashboard times (default UTC). Confirm the streaming country in Settings. Existing saved choices take precedence over the new US default.
 5. Reverse DNS and ISP lookup are disabled by default. `ENABLE_ISP_LOOKUP=true` permits DNS queries and sends public viewer IPs to ipwho.is. Only enable it if appropriate for your users.
 
-For the standard Compose install, pull and replace only the app. Pin `tknz/mediaops:0.2.0` in Compose for a fixed version.
+For the standard Compose install, pull and replace only the app. Pin `tknz/mediaops:0.3.0` in Compose for a fixed version.
 
 ```sh
 docker compose pull app
 docker compose up -d --no-deps app
 ```
 
-The app applies additive schema changes on startup. Check `/healthz`, sign in and verify your library. For rollback, restore your previous image digest and matching backups with the app stopped.
+The app applies additive schema changes on startup. Check `/healthz` and `/readyz`, sign in and verify your library. For rollback, restore your previous image digest and matching backups with the app stopped.
 
 ## Troubleshooting
 
