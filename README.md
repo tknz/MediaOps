@@ -262,9 +262,13 @@ These values are optional fallback paths for mounted legacy database files. They
 
 ## Updating
 
-### Upgrade to 0.3.0
+### Upgrade to 0.4.0
 
-Version 0.3.0 adds optional Prometheus metrics, a Grafana dashboard and a readiness probe. It corrects playback accounting, preserves queue data during source outages and prevents automatic retries of monitoring changes. Historical records are unchanged.
+Open **Settings → Configure Plex library sources** to review storage, category, audience and manager labels. Automatic suggestions use Plex names, agents and folder roots. Overrides follow the section UUID. Manager labels are descriptive and never grant write access to another service. Confirm the suggestions before using cleanup tools.
+
+**Libraries → Library sources** separates streamed file sizes from local files and DVR recordings. Shared paths count once. Plex byte sizes are estimates of indexed content, not filesystem allocation. Library membership can overlap. Movies with the same Plex GUID in both locations appear in the overlap list. A scan with missing sizes shows partial totals.
+
+New playback records retain the library and storage class when available. Filter History by library or storage. The 90-day source report uses completed live Plex sessions to avoid duplicate Tautulli counts. Older records without source metadata remain unknown. No historical sessions are rewritten during upgrade.
 
 Run a single replica and mount the entire `/config` directory. Settings updates now replace the file atomically. If you bind-mount an individual config file, switch to a directory mount before upgrading. The container disables Uvicorn access logs to keep webhook secrets out of request logs.
 
@@ -274,7 +278,7 @@ Run a single replica and mount the entire `/config` directory. Settings updates 
 4. Check your port binding if you replace the Compose file. Set `TZ` to an IANA time zone for dashboard times (default UTC). Confirm the streaming country in Settings. Existing saved choices take precedence over the new US default.
 5. Reverse DNS and ISP lookup are disabled by default. `ENABLE_ISP_LOOKUP=true` permits DNS queries and sends public viewer IPs to ipwho.is. Only enable it if appropriate for your users.
 
-For the standard Compose install, pull and replace only the app. Pin `tknz/mediaops:0.3.0` in Compose for a fixed version.
+For the standard Compose install, pull and replace only the app. Pin `tknz/mediaops:0.4.0` in Compose for a fixed version.
 
 ```sh
 docker compose pull app

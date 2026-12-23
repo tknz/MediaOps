@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import PlexSession
+from .library_sources import playback
 
 
 LOCAL_PREFIXES = ('10.', '192.168.', '172.16.', '172.17.', '172.18.', '172.19.', '172.2', '172.30.', '172.31.')
@@ -144,6 +145,8 @@ def _upsert_session(db: Session, row: dict[str, Any], source: str = 'tautulli') 
         'thumb_path': row.get('grandparent_thumb') or row.get('parent_thumb') or row.get('thumb'),
         'reach': _reach(row.get('location'), row.get('ip_address')),
     }
+    if row.get('section_id') or row.get('library_name'):
+        values.update(playback(db, row))
     if existing_id:
         existing = db.get(PlexSession, existing_id)
         if not existing:

@@ -251,7 +251,9 @@ async def storage_audit(db: Session, values=None):
                             if isinstance(result,Exception):errors.append(dict(source=inst['name'],title=owner['title'],error=error_label(result)))
                             else:files.extend(file_record(r,owner,inst['name'],kind) for r in result)
             except Exception as exc:errors.append(dict(source=inst['name'],error=error_label(exc)))
-    plex_groups,plex_errors,plex_scan=await plex_duplicate_groups(values)
+    from . import library_sources as origins
+    files = origins.local_files(db, files)
+    plex_groups,plex_errors,plex_scan=await plex_duplicate_groups(values, db=db)
     errors.extend(plex_errors)
     report=dict(checked_at=datetime.utcnow().isoformat(),files=files,duplicates=duplicate_groups(owners)+plex_groups,plex_scan=plex_scan,efficiency=efficiency_report(files),errors=errors,
                 complete=not errors,limitations='Arr metadata inventory only. No filesystem hash/inode verification, unmanaged-file scan, media deletion or transcoding. A Plex combined view is not a duplicate stored file.')
@@ -259,7 +261,7 @@ async def storage_audit(db: Session, values=None):
     return report
 
 
-async def plex_duplicate_groups(values=None):
+async def plex_duplicate_groups(values=None, *, db=None):
     """Find multiple distinct Plex file references, collapsing repeated combined-library views."""
     from xml.etree import ElementTree as ET
     from .clients import PlexClient, ServiceConfig
@@ -273,7 +275,11 @@ async def plex_duplicate_groups(values=None):
         libraries=await client.libraries()
     except Exception as exc:
         return [], [dict(source='Plex',error=error_label(exc))], 'partial'
+    from . import library_sources as origins
+    custom = origins.overrides(db) if db is not None else {}
+    rows = [origins.describe(lib, custom) for lib in libraries]
     for library in libraries:
+        if origins.describe(library, custom)['storage'] == 'streamed': continue
         if library.get('type') not in ('movie','show'):continue
         start=0
         try:
@@ -290,7 +296,7 @@ async def plex_duplicate_groups(values=None):
                     for media in node.findall('Media'):
                         for part in media.findall('Part'):
                             path=part.get('file')
-                            if not path:continue
+                            if not path or origins.protected(path, rows):continue
                             # Same absolute file in overlapping libraries is one stored reference.
                             copy=group['paths'].setdefault(path,dict(path=path,sources=[],references=[],size=int(part.get('size') or 0),edition=node.get('editionTitle'),codec=media.get('videoCodec'),resolution=media.get('videoResolution'),part_count=len(media.findall('Part'))))
                             if library['title'] not in copy['sources']:copy['sources'].append(library['title'])

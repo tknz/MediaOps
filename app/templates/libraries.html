@@ -1,5 +1,6 @@
 {% extends 'base.html' %}
 {% block content %}
+{% if user.is_admin %}<div class="source-links"><a href="/libraries/sources">Library sources</a><a href="/settings/libraries">Configure libraries</a></div>{% endif %}
 <div id="librariesApp" class="libraries-api-shell" aria-live="polite">
 {% include 'library_browse_fallback.html' %}
 </div>

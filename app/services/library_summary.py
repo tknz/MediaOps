@@ -8,7 +8,8 @@ from .libraries import arr_clients, movie_size, series_size
 from .settings_store import all_settings
 
 _lock = asyncio.Lock()
-SCHEMA_VERSION = 4
+from . import library_sources as origins
+SCHEMA_VERSION = 5
 
 async def plex_items(client, library, media_type):
     start = 0
@@ -28,13 +29,15 @@ def identity(node, library):
 async def plex_summary(values):
     client = PlexClient(ServiceConfig(url=values['plex_server_url'], token=values['plex_server_token']))
     libraries = await client.libraries()
+    rows = [origins.describe(lib, values.get('_overrides')) for lib in libraries]
     limit = asyncio.Semaphore(3)
     async def scan(library):
         async with limit:
             kind = library['type']; media_type = {'movie':1,'show':4,'artist':10,'photo':13}.get(kind)
             if media_type is None: return None
             personal = kind == 'movie' and str(library.get('agent') or '').endswith('.none')
-            result = dict(source=library['title'], kind='video' if personal else kind, paths={}, movies=set(), shows=set(), tracks=set(), videos=set(), photos=set(), episode_paths=set(), errors=[],catalogue_files=[],catalogue_owners=[])
+            section = origins.describe(library, values.get('_overrides'))
+            result = dict(section=section, source=library['title'], kind='video' if personal else kind, paths={}, movies=set(), shows=set(), tracks=set(), videos=set(), photos=set(), episode_paths=set(), errors=[],catalogue_files=[],catalogue_owners=[])
             try:
                 from .space_review import plex_owner,plex_file
                 shows = {};show_owners={}
@@ -56,8 +59,12 @@ async def plex_summary(values):
                         result['errors'].append(dict(source=library['title'], error='Media without file metadata')); continue
                     for part in parts:
                         path = part.get('file'); size = part.get('size')
-                        if not path or size is None:
-                            result['errors'].append(dict(source=library['title'], error='Missing file size')); continue
+                        if not path:
+                            result['errors'].append(dict(source=library['title'], error='Missing file path')); continue
+                        if size is None:
+                            result['errors'].append(dict(source=library['title'], error='Missing file size'))
+                            result['paths'].setdefault(path, 0)
+                            continue
                         # Exact paths collapse combined libraries; distinct versions still consume bytes.
                         result['paths'][path] = max(result['paths'].get(path,0),int(size))
                     for media in node.findall('Media'):
@@ -76,9 +83,16 @@ async def plex_summary(values):
     results = await asyncio.gather(*(scan(library) for library in libraries))
     paths, sources, errors = {}, [], [];catalogue_files={};catalogue_owners={}
     sets = {name:set() for name in ('movies','shows','tracks','videos','photos','episode_paths')}
+    streamed = {}
+    copies = {}
+    titles = {}
     for result in results:
         if result is None: continue
         for file in result['catalogue_files']:
+            file['storage'] = origins.storage_for(file['path'], rows, result['section'])
+            if file['kind'] == 'movie' and str(file.get('owner_guid')).startswith('plex://'):
+                titles[file['owner_guid']] = dict(title=file['title'], year=file['year'])
+                copies.setdefault(file['owner_guid'], set()).add(file['storage'])
             old=catalogue_files.get(file['path'])
             if old:old['sources']=sorted(set(old['sources']+file['sources']))
             else:catalogue_files[file['path']]=file
@@ -89,15 +103,20 @@ async def plex_summary(values):
                 old['rating_keys']=sorted(set(old['rating_keys']+owner['rating_keys']))
                 old['last_viewed_at']=max(old['last_viewed_at'],owner['last_viewed_at'])
             else:catalogue_owners[key]=owner
-        for path,size in result['paths'].items(): paths[path] = max(paths.get(path,0),size)
+        for path,size in result['paths'].items():
+            target = streamed if origins.storage_for(path, rows, result['section']) == 'streamed' else paths
+            target[path] = max(target.get(path, 0), size)
         for name in sets: sets[name].update(result[name])
         # Keep errors compact; count affected entries without returning media paths/titles.
         unique_errors = {(e['source'],e['error']) for e in result['errors']}
         errors.extend(dict(source=source,error=error) for source,error in sorted(unique_errors))
         counts = {name:len(result[name]) for name in sets}
-        sources.append(dict(source=result['source'],kind=result['kind'],bytes=sum(result['paths'].values()),file_count=len(result['paths']),
+        sources.append(dict(section_key=result['section']['key'],storage=result['section']['storage'],source=result['source'],kind=result['kind'],bytes=sum(result['paths'].values()),file_count=len(result['paths']),
             movies=counts['movies'],shows=counts['shows'],episodes=counts['episode_paths'],tracks=counts['tracks'],videos=counts['videos'],photos=counts['photos']))
+    shared = sorted((titles[k] for k,types in copies.items() if {'local','streamed'} <= types), key=lambda x:x['title'].casefold())
     return dict(checked_at=datetime.utcnow().isoformat(),provider='Plex',sources=sources,errors=errors,complete=not errors,
+        shared_movies=len(shared), _shared=shared,
+        _sections=libraries, streamed_bytes=sum(streamed.values()), streamed_files=len(streamed),
         total_bytes=sum(paths.values()),file_count=len(paths),movies=len(sets['movies']),shows=len(sets['shows']),episodes=len(sets['episode_paths']),
         tracks=len(sets['tracks']),videos=len(sets['videos']),photos=len(sets['photos']),
         _catalogue=dict(checked_at=datetime.utcnow().isoformat(),complete=not errors,errors=errors,files=list(catalogue_files.values()),owners=list(catalogue_owners.values())))
@@ -150,7 +169,9 @@ async def summary(db, values=None, *, refresh=False):
         cfg = values if values is not None else all_settings()
         plex_configured = bool(cfg.get('plex_server_url') and cfg.get('plex_server_token'))
         try:
-            report = await plex_summary(cfg) if plex_configured else await arr_summary(cfg)
+            report = await plex_summary(dict(cfg, _overrides=origins.overrides(db))) if plex_configured else await arr_summary(cfg)
+            if '_sections' in report:
+                origins.remember(db, report.pop('_sections'))
         except Exception as exc:
             if cached and cached.get('provider')=='Plex':
                 report = dict(cached,errors=[dict(source='Plex',error=audit.error_label(exc))],complete=False,refresh_failed=True,has_complete_snapshot=cached.get('has_complete_snapshot') or cached.get('complete',False))
@@ -158,11 +179,17 @@ async def summary(db, values=None, *, refresh=False):
                 return report
             report = await arr_summary(cfg)
             report.update(fallback_reason='Plex unavailable',errors=report['errors']+[dict(source='Plex',error=audit.error_label(exc))])
-        if not report['complete'] and cached and (cached.get('has_complete_snapshot') or cached.get('complete')) and cached.get('provider')==report['provider']:
+        sizes_only = bool(report.get('errors')) and all(e.get('error') == 'Missing file size' for e in report['errors'])
+        if not report['complete'] and not sizes_only and cached and cached.get('provider') == report['provider'] and (
+            cached.get('has_complete_snapshot') or cached.get('complete') or cached.get('sizes_only')
+        ):
             report = dict(cached,errors=report['errors'],complete=False,refresh_failed=True,has_complete_snapshot=True)
             audit.save(db,'inventory-summary',report)
             return report
+        report['sizes_only'] = sizes_only
         report['schema_version'] = SCHEMA_VERSION
+        if '_shared' in report:
+            audit.save(db, 'shared-movies', {'items': report.pop('_shared')})
         catalogue=report.pop('_catalogue',None)
         if catalogue is not None:
             audit.save(db,'plex-file-catalogue',catalogue)

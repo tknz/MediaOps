@@ -27,7 +27,7 @@
 
   function signature(payload){
     const sessions=(payload.sessions||[]).map(s=>[
-      s.session_key,s.session_id,s.user,s.title,s.grandparent_title,s.state,s.view_offset,
+      s.session_key,s.session_id,s.library,s.storage,s.user,s.title,s.grandparent_title,s.state,s.view_offset,
       s.bandwidth,s.part_decision,s.transcode_decision,s.remote_public_address,s.machine_identifier
     ].join('|'));
     const downloads=(payload.downloads||[]).map(d=>[
@@ -111,7 +111,7 @@
     return `<article class="stream-card">
       <div class="art"${art}></div>
       <div class="stream-body">
-        <p class="eyebrow">${esc(s.user)} · ${esc(s.state)}</p>
+        <p class="eyebrow">${esc(s.user)} · ${esc(s.state)} · ${esc(s.library || 'Unknown library')} · ${esc((s.storage || 'unknown').toUpperCase())}</p>
         <h2>${esc(streamTitle(s))}</h2>
         ${subhead(s)}
         <div class="progress"><span style="width:${progress}%"></span></div>

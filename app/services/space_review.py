@@ -1,4 +1,5 @@
 """Plex file-size review, independent of Arr ownership and deployment paths."""
+from . import library_sources as origins
 from datetime import datetime
 import hashlib
 from urllib.parse import urlencode
@@ -31,7 +32,7 @@ def plex_file(node, media, part, library, owner):
         last_viewed_at=int(node.get('lastViewedAt') or 0))
 
 def file_rows(db, inventory, source='all'):
-    catalogue=plex_catalogue(db);files=catalogue.get('files',[]);owners={};jobs=tracking.tasks(db)
+    catalogue=plex_catalogue(db);files=origins.local_files(db, catalogue.get('files',[]));owners={};jobs=tracking.tasks(db)
     watch=[dict(item) for item in inventory]
     for item in watch:
         identity=item.get('tvdb_id') if item['kind']=='series' else item.get('tmdb_id')
@@ -80,7 +81,7 @@ def file_rows(db, inventory, source='all'):
 
 def page(db, inventory, *, q='', source='all', kind='all', managed='all', min_gb=25, sort='size', direction='desc', page=1, page_size=50):
     if not 0 <= min_gb <= 100000:raise ValueError('Minimum size must be between 0 and 100000 GB.')
-    catalogue=plex_catalogue(db);files=catalogue.get('files',[]);rows=[]
+    catalogue=plex_catalogue(db);files=origins.local_files(db, catalogue.get('files',[]));rows=[]
     for row in file_rows(db,inventory,source):
         f=row;matches=row['owners']
         if q and normalized_title(q) not in normalized_title(f['title']+' '+f['path']):continue

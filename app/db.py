@@ -52,6 +52,10 @@ def ensure_schema_extensions():
                 'last_plex_sync_at TIMESTAMP',
             ],
             'plex_sessions': [
+                'library_key VARCHAR(128)',
+                'library_uuid VARCHAR(128)',
+                'storage VARCHAR(32)',
+                'library VARCHAR(255)',
                 'grandparent_rating_key VARCHAR(128)',
                 'grandparent_title VARCHAR(512)',
                 'parent_title VARCHAR(512)',
@@ -65,6 +69,9 @@ def ensure_schema_extensions():
                 'machine_id VARCHAR(255)',
             ],
             'active_plex_sessions': [
+                'library_key VARCHAR(128)',
+                'library_uuid VARCHAR(128)',
+                'storage VARCHAR(32)',
                 'grandparent_rating_key VARCHAR(128)',
                 'grandparent_title VARCHAR(512)',
                 'parent_title VARCHAR(512)',

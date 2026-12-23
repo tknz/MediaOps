@@ -1,4 +1,5 @@
 """Review and delete one explicitly confirmed Plex media version, preserving the others."""
+from . import library_sources as origins
 import asyncio
 import hashlib
 import re
@@ -59,7 +60,7 @@ def client():
 async def refresh(db):
     report=audit.state(db,'storage')
     if not report: raise ValueError('Run a library scan first')
-    groups, errors, status=await audit.plex_duplicate_groups()
+    groups, errors, status=await audit.plex_duplicate_groups(db=db)
     if errors: raise ValueError('Plex scan incomplete. Try Scan now after checking the connection.')
     # Keep Arr inventory groups; refresh only Plex file references.
     report['duplicates']=[g for g in report['duplicates'] if not str(g['identity']).startswith('plex://')]+groups
@@ -76,6 +77,8 @@ def selected(db, group_key, copy_key):
 
 async def inspect(db, group_key, copy_key, refresh_missing=True, *, remove_paths=(), plex=None, metadata=None, playing=None):
     group,chosen=selected(db,group_key,copy_key)
+    if any(origins.protected(c.get('path'), origins.sections(db)) for c in group['copies']):
+        raise ValueError('Streamed files cannot be removed here.')
     if not chosen.get('references'):
         if refresh_missing and str(group['identity']).startswith('plex://'):
             await refresh(db);return await inspect(db,group_key,copy_key,False,remove_paths=remove_paths,plex=plex,metadata=metadata,playing=playing)

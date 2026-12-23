@@ -23,6 +23,17 @@ def snapshot(db, scheduler_running: bool) -> bytes:
     ):
         gauge(name, description).set(db.scalar(select(func.count()).select_from(model)))
 
+    by_storage = gauge('sessions_by_storage', 'Active sessions by storage class.', ['storage'])
+    counts = dict(db.execute(select(ActivePlexSession.storage, func.count()).group_by(ActivePlexSession.storage)).all())
+    for key in ('local', 'dvr', 'streamed', 'unknown'):
+        by_storage.labels(key).set(counts.get(key, 0) + (counts.get(None, 0) if key == 'unknown' else 0))
+    inventory = db.get(LibraryAuditState, 'inventory-summary')
+    if inventory:
+        report = json.loads(inventory.payload)
+        if 'streamed_bytes' in report:
+            gauge('stored_bytes', 'Plex local and DVR file sizes.').set(report['total_bytes'])
+            gauge('streamed_bytes', 'Plex streamed file sizes.').set(report['streamed_bytes'])
+
     running = gauge('job_running', 'Whether the latest run is running.', ['job_id'])
     finished = gauge('job_last_finish_timestamp_seconds', 'Most recent finish in retained history.', ['job_id'])
     success = gauge('job_last_success', 'Whether the last finished run completed without issues.', ['job_id'])

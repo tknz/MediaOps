@@ -1,4 +1,5 @@
 """Read-only discovery of compact replacements, followed by explicit batch approval."""
+from . import library_sources as origins
 import asyncio
 import hashlib
 import json
@@ -86,7 +87,7 @@ async def current_rows(db, *, q='', source='all', min_gb=0, managed='all'):
     if not 0 <= min_gb <= 100000:raise ValueError('Invalid minimum size.')
     entries=await inventory(libraries.arr_clients('radarr'),limit=False)
     catalogue=libraries.plex_catalogue(db)
-    files=[f for f in catalogue.get('files',[]) if f['kind']=='movie']
+    files=[f for f in origins.local_files(db, catalogue.get('files',[])) if f['kind']=='movie']
     values=[];by_id={};plex_by_id={}
     for f in files:plex_by_id.setdefault(f.get('tmdb_id'),[]).append(f)
     for inst,movie in entries:by_id.setdefault(movie.get('tmdbId'),[]).append((inst,movie))

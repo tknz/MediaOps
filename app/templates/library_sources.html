@@ -1,0 +1,25 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="graphs-hero"><div><p class="eyebrow">Settings / Plex</p><h1>Library sources</h1>
+<p>Choose Auto to follow Plex names, agents and folders. Overrides follow the library UUID across renames. Manager labels describe ownership and never connect or redirect an Arr service.</p>
+<a href="/libraries/sources">View source report →</a></div></section>
+{% if saved %}<p class="panel" role="status">Saved. Inventory refresh requested. Playback changes apply to new observations.</p>{% endif %}
+{% if unavailable %}<p class="panel" role="alert">Plex unavailable. Showing the last discovered sections.</p>{% endif %}
+<form method="post" action="/settings/libraries">
+{% for s in sections %}
+<section class="panel source-row">
+  <div><h2>{{ s.title }}</h2><small>Section {{ s.key }} · {{ s.roots|join(' · ') }}</small></div>
+  <input type="hidden" name="identity" value="{{ s.identity }}">
+  {% for field, choices in fields.items() %}
+  <label>{{ field|title }}
+    <select name="{{ s.identity }}:{{ field }}">
+      <option value="">Auto{% if field not in s.custom %} · {{ s[field] }}{% endif %}</option>
+      {% for option in choices %}<option value="{{ option }}" {% if field in s.custom and option == s[field] %}selected{% endif %}>{{ option }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endfor %}
+</section>
+{% else %}<p class="panel">Connect Plex in Settings to discover libraries.</p>{% endfor %}
+{% if sections and not unavailable %}<div class="source-links"><button type="submit">Save classifications</button><a href="/settings">Cancel</a></div>{% endif %}
+</form>
+{% endblock %}

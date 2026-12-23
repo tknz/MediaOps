@@ -118,7 +118,7 @@
 {% endif %}
 
 {% if active_tab == 'history' %}
-<section class="panel"><h2 id="history">Recent watch history</h2><table><thead><tr><th>When</th><th>Title</th><th>Type</th><th>Watched</th><th>Decision</th><th>Player</th></tr></thead><tbody>{% for r in history_rows %}<tr><td>{{ r.started_at.strftime('%Y-%m-%d %H:%M') }}</td><td>{{ r.title or 'Unknown title' }}</td><td>{{ r.media_type }}</td><td>{{ (r.watched_seconds/60)|round|int }} min</td><td>{{ r.transcode_decision }}</td><td>{{ r.player or '—' }}</td></tr>{% endfor %}</tbody></table></section>
+<section class="panel"><h2 id="history">Recent watch history</h2><table><thead><tr><th>When</th><th>Title</th><th>Type</th><th>Watched</th><th>Decision</th><th>Player</th></tr></thead><tbody>{% for r in history_rows %}<tr><td>{{ r.started_at.strftime('%Y-%m-%d %H:%M') }}</td><td>{{ r.title or 'Unknown title' }}<small class="source-tag">{{ r.library or 'Unknown library' }} · {{ (r.storage or 'unknown')|upper }}</small></td><td>{{ r.media_type }}</td><td>{{ (r.watched_seconds/60)|round|int }} min</td><td>{{ r.transcode_decision }}</td><td>{{ r.player or '—' }}</td></tr>{% endfor %}</tbody></table></section>
 {% endif %}
 
 {% if active_tab == 'graphs' %}

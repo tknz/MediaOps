@@ -1,0 +1,30 @@
+name: Publish MediaOps 0.4.0 release
+on:
+  push:
+    tags: ['v0.4.0']
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'tknz/MediaOps'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Publish notes for the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.4.0 --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title 'MediaOps 0.4.0 — Plex library sources' --notes-file - <<'NOTES'
+          ## Library sources
+          - Open **Libraries → Library sources** for local and streamed sizes, DVR libraries, movies in both locations and 90-day viewing trends.
+          - Review automatic classifications in **Settings → Configure Plex library sources**. Overrides follow Plex UUIDs. Management labels do not change download routing.
+          - See source badges in Now Playing, History and user profiles. Filter history by storage or Plex library. Older sessions without reliable source metadata remain unknown.
+          - Streamed paths are excluded from local size totals and Plex file cleanup. Missing sizes are reported separately from failed scans.
+          - Import the [updated Grafana dashboard](https://raw.githubusercontent.com/tknz/MediaOps/v0.4.0/docs/grafana-mediaops.json) for storage and session gauges.
+
+          ## Upgrade
+          Back up PostgreSQL, configuration and the environment file before starting the new image. The app adds nullable columns at startup. Run one replica with a directory mounted at /config. Wait for the first inventory scan and review classifications before managing files.
+
+          [Docker Hub](https://hub.docker.com/r/tknz/mediaops) · [Upgrade guide](https://github.com/tknz/MediaOps/tree/v0.4.0#updating) · [Changes since 0.3.0](https://github.com/tknz/MediaOps/compare/v0.3.0...v0.4.0)
+          NOTES

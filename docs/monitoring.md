@@ -38,3 +38,7 @@ scrape_configs:
 Job series use fixed registry IDs as the only application label. Series appear as records become available. Scrapes read local aggregates and retained run history. No upstream calls are made. The latest finish can be a failure, and a disabled integration can finish without collecting data. Queue rows from failed sources retain their previous timestamps.
 
 For a configured Plex poll running every 30 seconds, alert on `time() - mediaops_job_last_finish_timestamp_seconds{job_id="plex-poll"} > 120` or an absent series after startup. Adjust for your actual schedule. Check `mediaops_job_last_success == 0` separately and inspect **Jobs** for details. A completed audit with findings also sets this gauge to zero.
+
+## Library sources
+
+The dashboard includes active sessions by storage class (`mediaops_sessions_by_storage`) and two byte gauges. `mediaops_stored_bytes` includes local files and DVR recordings. `mediaops_streamed_bytes` reports logical sizes of streamed files. Byte gauges appear after the first Plex inventory with source data. Missing sizes are omitted. Check the inventory status in MediaOps before comparing totals.

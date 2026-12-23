@@ -1,4 +1,5 @@
 """Reviewed exact-version deletion through Plex; never access media mounts."""
+from . import library_sources as origins
 import asyncio
 import base64
 import hashlib
@@ -67,6 +68,8 @@ async def file_state(plex,path,movie=False):
 
 async def inspect(db,key,*,plex=None,inventory=None):
     cached=selected(db,key);plex=plex or client()
+    if cached.get('storage') == 'streamed' or origins.protected(cached.get('path'), origins.sections(db)):
+        raise ValueError('Streamed files cannot be removed here.')
     rating=str(cached.get('rating_key') or '')
     if not rating.isdigit():raise ValueError('Refresh the Plex inventory before deleting this file.')
     prefs=ET.fromstring(await plex.get('/:/prefs'))

@@ -1,5 +1,6 @@
 from datetime import datetime
 from sqlalchemy import select
+from .library_sources import playback
 from sqlalchemy.orm import Session
 from ..models import ActivePlexSession, PlexSession
 
@@ -28,7 +29,7 @@ def upsert_active_from_live(db: Session, data: dict) -> ActivePlexSession:
         'parent_media_index': data.get('parent_media_index'),
         'media_type': data.get('type'),
         'thumb_path': data.get('thumb'),
-        'library': data.get('library'),
+        **playback(db, data),
         'player': data.get('player'),
         'platform': data.get('platform'),
         'player_address': data.get('player_address'),
@@ -103,6 +104,7 @@ def finalize_session(db: Session, active: ActivePlexSession, *, stopped: datetim
         media_index=active.media_index,
         parent_media_index=active.parent_media_index,
         media_type=active.media_type,
+        library=active.library, library_key=active.library_key, library_uuid=active.library_uuid, storage=active.storage,
         started_at=active.started_at,
         stopped_at=stopped,
         watched_seconds=watched,

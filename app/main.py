@@ -42,6 +42,7 @@ from .services.local_auth import hash_password, local_auth_configured, local_ple
 from .services.integration_tokens import DEFAULT_HOMEASSISTANT_SCOPES, active_integration_tokens, issue_integration_token, revoke_integration_token
 from .api_auth import AuthContext, require_auth
 from .services import libraries as library_service
+from .services import library_sources as origins
 from .services import job_engine
 from .services.job_registry import SCHEDULE_DEFAULTS
 from .services import library_audit, library_summary, download_controls, duplicate_actions, space_review, compact_policy, streaming_availability, library_actions
@@ -321,6 +322,13 @@ async def scheduled_plex_poll():
     client = PlexClient(ServiceConfig(url=cfg['plex_server_url'], token=cfg['plex_server_token']))
     sessions = await client.sessions()
     with SessionLocal() as db:
+        if sessions and not origins.sections(db):
+            try:
+                libraries = await client.libraries()
+            except Exception:
+                libraries = []
+            if libraries:
+                origins.remember(db, libraries)
         reconcile_live_sessions(db, sessions)
         await enforce_policies(db, client, sessions)
 
@@ -581,6 +589,82 @@ def startup():
     if not scheduler.running:
         configure_scheduler()
         scheduler.start()
+
+
+@app.get('/settings/libraries', response_class=HTMLResponse)
+async def source_settings(request: Request, db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin:
+        raise HTTPException(403, 'Administrator required')
+    cfg = all_settings()
+    unavailable = True
+    if cfg.get('plex_server_url') and cfg.get('plex_server_token'):
+        client = PlexClient(ServiceConfig(url=cfg['plex_server_url'], token=cfg['plex_server_token']))
+        try:
+            libraries = await client.libraries()
+        except Exception:
+            pass
+        else:
+            origins.remember(db, libraries)
+            unavailable = False
+    return templates.TemplateResponse('library_sources.html', dict(
+        request=request, user=user, sections=origins.sections(db), fields=origins.FIELDS,
+        unavailable=unavailable, saved=request.query_params.get('saved') == '1',
+        inventory=library_audit.state(db, 'inventory-summary') or {}))
+
+
+@app.post('/settings/libraries')
+async def save_sources(request: Request, db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin:
+        raise HTTPException(403, 'Administrator required')
+    form = await request.form()
+    rows = origins.sections(db)
+    if not rows or form.getlist('identity') != [r['identity'] for r in rows]:
+        raise HTTPException(409, 'Library list changed. Reload before saving.')
+    custom = origins.overrides(db)
+    for row in rows:
+        identity = row['identity']
+        updates = {}
+        for field, choices in origins.FIELDS.items():
+            value = form.get(identity + ':' + field)
+            if value == '':
+                continue
+            if value not in choices:
+                raise HTTPException(422, 'Invalid library classification')
+            updates[field] = value
+        custom[identity] = updates
+    library_audit.save(db, 'section-overrides', custom)
+    cached = library_audit.state(db, 'inventory-summary')
+    if cached:
+        library_audit.save(db, 'inventory-summary', dict(cached, refresh_requested=True))
+    if scheduler.running:
+        scheduler.add_job(scheduled_library_inventory, 'date', id='inventory-after-source-change', replace_existing=True)
+    return RedirectResponse('/settings/libraries?saved=1', status_code=303)
+
+
+@app.get('/libraries/sources', response_class=HTMLResponse)
+def source_report(request: Request, storage: str = '', db: Session = Depends(get_db)):
+    user = current_user(request, db)
+    if not user or not user.is_admin:
+        raise HTTPException(403, 'Administrator required')
+    inventory = library_audit.state(db, 'inventory-summary') or {}
+    rows = origins.sections(db)
+    totals = {s.get('section_key'):s for s in inventory.get('sources', [])}
+    storage_key = func.coalesce(PlexSession.storage, 'unknown')
+    since = datetime.utcnow() - timedelta(days=90)
+    base = select(storage_key, func.count(), func.sum(PlexSession.watched_seconds)).where(
+        PlexSession.started_at >= since, PlexSession.source == 'plex-live')
+    usage = db.execute(base.group_by(storage_key)).all()
+    streamed = [PlexSession.started_at >= since, PlexSession.source == 'plex-live', PlexSession.storage == 'streamed']
+    def ranking(column):
+        return db.execute(select(column, func.count(), func.sum(PlexSession.watched_seconds))
+                          .where(*streamed).group_by(column).order_by(func.sum(PlexSession.watched_seconds).desc()).limit(10)).all()
+    return templates.TemplateResponse('source_report.html', dict(
+        request=request, user=user, inventory=inventory, usage=usage, storage=storage, totals=totals,
+        sections=[r for r in rows if not storage or r['storage'] == storage],
+        shared=(library_audit.state(db, 'shared-movies') or {}).get('items', []),
+        viewers=ranking(PlexSession.username), titles=ranking(func.coalesce(PlexSession.grandparent_title, PlexSession.title))))
 
 
 @app.get('/healthz')
@@ -850,6 +934,8 @@ def plex_session_payload(row: PlexSession) -> dict:
     return {
         'id': row.id, 'source': row.source, 'source_id': row.source_id,
         'username': row.username, 'title': media_display_title(row),
+        'library': row.library, 'library_key': row.library_key, 'library_uuid': row.library_uuid,
+        'storage': row.storage or 'unknown',
         'raw_title': row.title, 'media_type': row.media_type,
         'started_at': iso(row.started_at), 'stopped_at': iso(row.stopped_at),
         'watched_seconds': row.watched_seconds,
@@ -888,7 +974,8 @@ def active_session_payload(row: ActivePlexSession) -> dict:
         'media_index': row.media_index,
         'parent_media_index': row.parent_media_index,
         'type': row.media_type,
-        'library': row.library,
+        'library': row.library, 'library_key': row.library_key, 'library_uuid': row.library_uuid,
+        'storage': row.storage or 'unknown',
         'thumb': row.thumb_path,
         'view_offset': row.last_view_offset_ms or 0,
         'duration': row.duration_ms,
@@ -2371,7 +2458,7 @@ def graphs_api(
 
 @app.get('/api/history')
 async def history_api(
-    selected_user: str = '', media_type: str = '', decision: str = '', days: str = '365',
+    storage: str = '', section: str = '', selected_user: str = '', media_type: str = '', decision: str = '', days: str = '365',
     db: Session = Depends(get_db), context: AuthContext = Depends(require_auth)
 ):
     allowed_days = {'30', '90', '365', 'all'}
@@ -2383,6 +2470,10 @@ async def history_api(
         filters.append(func.lower(PlexSession.username) == selected_user.lower())
     if not context.is_admin:
         filters.append(func.lower(PlexSession.username) == context.username.lower())
+    if storage:
+        filters.append(func.coalesce(PlexSession.storage, 'unknown') == storage)
+    if section:
+        filters.append(PlexSession.library_key == section)
     if media_type:
         filters.append(PlexSession.media_type == media_type)
     if decision:
@@ -2869,7 +2960,7 @@ def cached_art(name: str):
 
 
 @app.get('/history', response_class=HTMLResponse)
-async def history(request: Request, db: Session = Depends(get_db), selected_user: str = '', media_type: str = '', decision: str = '', days: str = '365'):
+async def history(request: Request, db: Session = Depends(get_db), storage: str = '', section: str = '', selected_user: str = '', media_type: str = '', decision: str = '', days: str = '365'):
     user = current_user(request, db)
     if not user:
         return RedirectResponse('/', status_code=302)
@@ -2882,6 +2973,10 @@ async def history(request: Request, db: Session = Depends(get_db), selected_user
         filters.append(func.lower(PlexSession.username) == selected_user.lower())
     if not user.is_admin:
         filters.append(func.lower(PlexSession.username) == user.username.lower())
+    if storage:
+        filters.append(func.coalesce(PlexSession.storage, 'unknown') == storage)
+    if section:
+        filters.append(PlexSession.library_key == section)
     if media_type:
         filters.append(PlexSession.media_type == media_type)
     if decision:
@@ -2907,7 +3002,8 @@ async def history(request: Request, db: Session = Depends(get_db), selected_user
         'transcodes': int(stats_row[3] or 0),
         'bandwidth_rows': int(stats_row[4] or 0),
     }
-    return templates.TemplateResponse('history.html', {'request': request, 'user': user, 'rows': rows, 'users': users, 'selected_user': selected_user, 'media_type': media_type, 'decision': decision, 'selected_days': selected_days, 'media_types': media_types, 'decisions': decisions, 'history_stats': history_stats})
+    return templates.TemplateResponse('history.html', {'request': request, 'user': user, 'rows': rows, 'users': users, 'selected_user': selected_user, 'media_type': media_type, 'decision': decision, 'selected_days': selected_days, 'media_types': media_types, 'decisions': decisions, 'history_stats': history_stats,
+        'storage': storage, 'section': section, 'sections': origins.sections(db) if user.is_admin else []})
 
 
 @app.post('/users/{username}/seerr')
@@ -3087,7 +3183,10 @@ def library_audit_payload(db, source='all', page=1, target_mbps=None):
     health = library_audit.state(db, 'health')
     result = {'page': 1, 'pages': 1, 'candidate_count': 0, 'storage': None, 'health': health, 'source': source, 'sources': [], 'target_mbps': target_mbps}
     if storage:
-        files = storage.get('files', [])
+        sections = origins.sections(db)
+        storage['duplicates'] = [g for g in storage.get('duplicates', [])
+                                 if not any(origins.protected(c.get('path'), sections) for c in g['copies'])]
+        files = origins.local_files(db, storage.get('files', []))
         result['sources'] = sorted({f['source'] for f in files} | {v for g in storage.get('duplicates', []) for c in g['copies'] for v in c.get('sources',[c['source']])})
         files = [f for f in files if source == 'all' or f['source'] == source]
         efficiency = library_audit.efficiency_report(files, target_mbps)
@@ -3346,6 +3445,8 @@ async def plex_webhook(request: Request, db: Session = Depends(get_db)):
     if event in {'media.play', 'media.resume'}:
         data = {
             'session_key': session_key,
+            'library_key': metadata.get('librarySectionID'),
+            'library': metadata.get('librarySectionTitle'),
             'user_id': account.get('id'),
             'user': account.get('title') or 'unknown',
             'rating_key': metadata.get('ratingKey'),

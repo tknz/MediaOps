@@ -1,0 +1,34 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="graphs-hero"><div><p class="eyebrow">Plex inventory</p><h1>Library sources</h1>
+<p>See where your media lives and which libraries people use.</p><a href="/settings/libraries">Configure libraries →</a></div></section>
+{% if inventory.streamed_bytes is defined %}
+<section class="stats">
+{% for label,value in [('Local + DVR', inventory.total_bytes|bytes), ('Streamed', inventory.streamed_bytes|bytes), ('Streamed files', inventory.streamed_files), ('Movies in both', inventory.shared_movies)] %}
+<article><p class="eyebrow">{{ label }}</p><b>{{ value }}</b></article>
+{% endfor %}
+</section>
+<p class="muted">All libraries · Plex file sizes, counted once per path. Streamed sizes are excluded from local totals. Movie overlap uses matching Plex GUIDs.</p>
+{% else %}<p class="panel">Waiting for a source-aware inventory scan.</p>{% endif %}
+{% if inventory.refresh_requested or inventory.refresh_failed or inventory.complete == false %}<p class="panel">{% if inventory.sizes_only and not inventory.refresh_failed %}Plex omitted some file sizes. Byte totals exclude those files.{% else %}Inventory is incomplete or awaiting refresh. Counts may be stale.{% endif %}</p>{% endif %}
+<section class="panel"><div class="source-links">
+{% for k,name in [('', 'All libraries'),('local','Local'),('streamed','Streamed'),('dvr','DVR')] %}<a href="?storage={{ k }}" {% if storage==k %}aria-current="page"{% endif %}>{{ name }}</a>{% endfor %}
+</div>
+<div class="audit-table-wrap"><table class="audit-table"><thead><tr><th>Library</th><th>Storage</th><th>Category</th><th>Audience</th><th>Manager label</th><th>Files</th><th>Size</th></tr></thead><tbody>
+{% for s in sections %}{% set t=totals.get(s.key) %}<tr>
+<td><a href="/history?section={{ s.key|urlencode }}">{{ s.title }}</a></td>
+<td><span class="source-tag {{ s.storage }}">{{ s.storage|upper }}</span></td><td>{{ s.category }}</td><td>{{ s.audience }}</td><td>{{ s.manager }}</td>
+<td>{{ t.file_count if t else '—' }}</td><td>{{ t.bytes|bytes if t else '—' }}</td></tr>
+{% else %}<tr><td colspan="7">No matching libraries. Check library settings.</td></tr>{% endfor %}
+</tbody></table></div><small>Library rows can overlap. Select a library to see its playback history.</small></section>
+{% if shared %}<details class="panel"><summary>Movies available locally and streamed ({{ shared|length }})</summary>
+<ul>{% for movie in shared %}<li>{{ movie.title }}{% if movie.year %} ({{ movie.year }}){% endif %}</li>{% endfor %}</ul></details>{% endif %}
+<section class="panel"><h2>Viewing by storage · 90 days</h2>
+<p class="muted">Completed Plex sessions only. Imported Tautulli rows are excluded to avoid counting the same viewing twice. Unknown includes older sessions without source data.</p>
+{% for key,count,seconds in usage %}<div class="source-links"><a href="/history?storage={{ key }}&amp;days=90">{{ key|upper }}</a><span>{{ count }} sessions · {{ '%.1f'|format(seconds/3600) }} h</span></div>{% else %}No completed sessions.{% endfor %}
+</section>
+<div class="grid two">{% for heading,rows in [('Top streamed titles',titles),('Streamed viewing by user',viewers)] %}
+<section class="panel"><h2>{{ heading }}</h2><p class="muted">Last 90 days · ranked by time watched</p>
+{% for label,count,seconds in rows %}<p><b>{{ label or 'Unknown' }}</b> · {{ count }} plays · {{ '%.1f'|format(seconds/3600) }} h</p>{% else %}No streamed sessions recorded yet.{% endfor %}</section>
+{% endfor %}</div>
+{% endblock %}

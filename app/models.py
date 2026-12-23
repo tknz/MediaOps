@@ -82,6 +82,10 @@ class PlexLibraryItem(Base):
 
 class PlexSession(Base):
     __tablename__ = 'plex_sessions'
+    library_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    library_uuid: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    storage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    library: Mapped[str | None] = mapped_column(String(255), nullable=True)
     __table_args__ = (UniqueConstraint('source', 'source_id', name='uq_plex_source_session'),)
     id: Mapped[int] = mapped_column(primary_key=True)
     source: Mapped[str] = mapped_column(String(32), default='plex')
@@ -158,6 +162,9 @@ class IntegrationToken(Base):
 
 class ActivePlexSession(Base):
     __tablename__ = 'active_plex_sessions'
+    library_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    library_uuid: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    storage: Mapped[str | None] = mapped_column(String(32), nullable=True)
     session_key: Mapped[str] = mapped_column(String(128), primary_key=True)
     plex_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     username: Mapped[str] = mapped_column(String(255), index=True)

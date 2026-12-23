@@ -108,6 +108,7 @@ class PlexClient(JsonServiceClient):
             loc = item.find('Location')
             libs.append({
                 'key': item.attrib.get('key'), 'title': item.attrib.get('title'), 'type': item.attrib.get('type'),
+                'paths': [p.get('path') for p in item.findall('Location') if p.get('path')],
                 'agent': item.attrib.get('agent'), 'uuid': item.attrib.get('uuid'), 'path': loc.attrib.get('path') if loc is not None else None,
                 'scanned_at': item.attrib.get('scannedAt'),
             })
@@ -169,6 +170,7 @@ class PlexClient(JsonServiceClient):
                 'summary': item.attrib.get('summary'),
                 'studio': item.attrib.get('studio'),
                 'library': item.attrib.get('librarySectionTitle'),
+                'library_key': item.attrib.get('librarySectionID'),
                 'thumb': item.attrib.get('thumb'),
                 'art': item.attrib.get('art'),
                 'view_offset': int(item.attrib.get('viewOffset', '0')),
